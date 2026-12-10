@@ -5426,6 +5426,7 @@ document.querySelectorAll('.nav-item[data-view]').forEach(item=>{
     if(item.dataset.locked==='true') return; // item bloqueado (cadeado) — não abre o dashboard
     document.querySelectorAll('.nav-item[data-view]').forEach(i=>i.classList.toggle('active', i===item));
     const view = item.dataset.view;
+    { const nR = (typeof state!=='undefined' && state.cfRasc) ? Object.keys(state.cfRasc).length : 0; if(nR && view!=='coletafoliar-dash'){ const a = document.getElementById('cfAvisoSair'); if(a) a.remove(); const av = document.createElement('div'); av.id = 'cfAvisoSair'; av.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:10050;background:#fff6d6;border:1px solid #e0b100;color:#5a4400;border-radius:10px;padding:10px 14px;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.2);max-width:360px'; av.innerHTML = '⚠ Coleta Foliar: <b>'+nR+' linha(s) alterada(s) sem salvar</b>. Volte à aba e clique em <b>Salvar tudo</b>.'; document.body.appendChild(av); setTimeout(()=>{ if(av.parentNode) av.remove(); }, 8000); } }
     document.getElementById('viewAlimentacao').style.display = view==='alimentacao' ? 'block' : 'none';
     document.getElementById('viewDashboardMg').style.display = view==='dashboard-mg' ? 'block' : 'none';
     document.getElementById('viewLadroes').style.display = view==='ladroes-dash' ? 'block' : 'none';
@@ -5533,6 +5534,7 @@ function cfMapearColunas(table){
   return cols;
 }
 function cfCalc(table){
+  if(typeof table._cfFonte==='function') return table._cfFonte();   // tabela que filtra sobre os DADOS: { linhas:[ids], vals:[[valor por coluna]] }, sem ler o DOM
   const linhas = [...table.querySelectorAll('tbody tr')].filter(tr=> !(tr.children.length===1 && tr.children[0].colSpan>1));
   const vals = linhas.map(tr=> table._cfCols.map(col=> cfValorCelula(tr.children[col.idx])));
   return { linhas, vals };
@@ -5550,9 +5552,11 @@ function cfAplicar(table){
   const calc = cfCalc(table), cols = table._cfCols;
   const ativos = cols.map(col=> col.skip ? null : cfSetAtivo(table, col, calc));
   let visiveis = 0;
+  const porDados = typeof table._cfFonte==='function', idsOk = [];
   calc.linhas.forEach((tr,r)=>{
     const ok = ativos.every((s,c)=> !s || s.has(calc.vals[r][c]));
-    tr.style.display = ok ? '' : 'none';
+    if(porDados){ if(ok) idsOk.push(tr); }
+    else tr.style.display = ok ? '' : 'none';
     if(ok) visiveis++;
   });
   cols.forEach((col,c)=>{
@@ -5561,7 +5565,8 @@ function cfAplicar(table){
     col.btn.classList.toggle('active', !!s);
     col.btn.textContent = s ? '▾ '+s.size : '▾';
   });
-  if(typeof table._cfAoFiltrar==='function') table._cfAoFiltrar(calc.linhas.filter(tr=> tr.style.display!=='none'), ativos.some(Boolean));   // gancho opcional: a aba Coleta Foliar recalcula KPIs, cartões e mapa com as linhas visíveis
+  if(porDados){ if(typeof table._cfAoFiltrarIds==='function') table._cfAoFiltrarIds(idsOk, ativos.some(Boolean)); }
+  else if(typeof table._cfAoFiltrar==='function') table._cfAoFiltrar(calc.linhas.filter(tr=> tr.style.display!=='none'), ativos.some(Boolean));   // gancho opcional: a aba Coleta Foliar recalcula KPIs, cartões e mapa com as linhas visíveis
   if(table._cfResumo){
     const algum = ativos.some(Boolean);
     table._cfResumo.style.display = algum ? 'flex' : 'none';
@@ -5571,6 +5576,7 @@ function cfAplicar(table){
 }
 function cfFecharPop(){ if(cfPop){ cfPop.remove(); cfPop = null; } }
 function cfAbrirPop(table, col, btn){
+  if(table._cfAntes) table._cfAntes();   // tabelas que mostram as linhas aos poucos carregam todas antes de abrir o filtro
   cfFecharPop();
   const chave = table.dataset.colfilter;
   COLFILTROS[chave] = COLFILTROS[chave] || {};
@@ -5934,6 +5940,34 @@ const CF_COLETA_STATUS_OPTIONS = ['Pendente',CF_STATUS_SINALIZADA,'Coletado','No
 const CF_COR_STATUS = { 'Pendente':['#f6b8b0','#8a1c13'], 'Enviado':['#bfe6cb','#14532d'], 'Coletado':['#bfe6cb','#14532d'], 'No laboratório':['#ffe27a','#5a4400'], [CF_STATUS_SINALIZADA]:['#ffe27a','#5a4400'], 'Laudo recebido':['#6dbb88','#06361a'], 'Dado compilado no crop do Cliente':['#a8c8f0','#0f3b78'], 'Não coletado':['#111111','#ffffff'] };   // UMA paleta só: [fundo, texto]. A tabela (status), as faixas do gráfico "Etapas da coleta por consultor" e a legenda leem esta mesma lista
 const cfEstiloStatus = v=>{ const k = CF_COR_STATUS[v]; return k ? 'background:'+k[0]+';color:'+k[1]+';font-weight:500;' : ''; };
 const CF_COR_COLETADO = '#2e8b57';   // célula "dias até coleta" depois que a coleta aconteceu
+// Colunas de resultado da análise foliar (depois de "Status da coleta"): chave, rótulo, unidade. Guardadas no mesmo jsonb da Coleta Foliar como lab_<chave>.
+const CF_LAB = [['prod','Produtividade','sc/ha'],['n','N','g/kg'],['p','P','g/kg'],['k','K','g/kg'],['ca','Ca','g/kg'],['mg','Mg','g/kg'],['s','S','g/kg'],
+  ['b','B','mg/kg'],['mn','Mn','mg/kg'],['cu','Cu','mg/kg'],['zn','Zn','mg/kg'],['fe','Fe','mg/kg'],['co','Co','mg/kg'],['mo','Mo','mg/kg'],['ni','Ni','mg/kg']];   // ordem do Excel (também é a ordem de colar e de exportar)
+// texto -> número ("89,17" ou "89.17"); vazio, "ns", "nd", "-" e 0 ficam em branco (null); texto que não é número devolve undefined (inválido)
+function cfParseLab(txt){
+  const t = String(txt==null ? '' : txt).replace(/\s+/g,' ').trim();
+  if(t==='' || /^(ns|nd|n\.?s\.?|n\.?d\.?|-|—|–)$/i.test(t)) return null;
+  if(!/^[+-]?\d+([.,]\d+)?$/.test(t)) return undefined;
+  const n = parseFloat(t.replace(',','.'));
+  return n===0 ? null : n;
+}
+// Referência Grower (soja): limites entre Baixo | Médio | Adequado | Elevado (valor exatamente no limite vai pra faixa de cima). Sem referência: Produtividade, Co, Mo, Ni.
+const CF_LAB_REF = { n:[38.7,48.4,55.6], p:[2.4,3.6,4.5], k:[19.3,24.8,30.3], ca:[6.4,11.3,14.9], mg:[3.6,4,5.1], s:[2.2,3,3.7],
+  b:[36.1,46.4,61.9], cu:[7.3,10.1,13.4], fe:[91.4,130.5,156.7], mn:[42.5,58.9,78.5], zn:[30.9,42.9,59.5] };
+const CF_LAB_CORES = { baixo:['#f8d9d6','#7a1f17','Baixo'], medio:['#fbeab8','#6b4e00','Médio'], adequado:['#d6ecd2','#1f4d22','Adequado'], elevado:['#d3e3f7','#1d3f6e','Elevado'] };   // tons suaves: fundo claro e texto escuro
+function cfLabClasse(k, v){
+  const t = CF_LAB_REF[k]; if(!t || v==null || v==='' || isNaN(v)) return null;
+  const f = x=> String(x).replace('.',','), col = CF_LAB.find(c=>c[0]===k) || [];
+  const cl = v<t[0] ? 'baixo' : v<t[1] ? 'medio' : v<t[2] ? 'adequado' : 'elevado';
+  const faixa = cl==='baixo' ? '< '+f(t[0]) : cl==='medio' ? f(t[0])+' a '+f(t[1]) : cl==='adequado' ? f(t[1])+' a '+f(t[2]) : '≥ '+f(t[2]);
+  return { cl, rot:CF_LAB_CORES[cl][2], tip: col[1]+': '+CF_LAB_CORES[cl][2]+' ('+faixa+' '+(col[2]||'')+')' };
+}
+function cfLabPintar(inp){   // pinta o campo conforme a faixa do valor que está nele
+  const k = (inp.dataset.cfCampo||'').replace(/^lab_/,''), v = cfParseLab(inp.value), c = (v==null) ? null : cfLabClasse(k, v);
+  if(c){ inp.style.setProperty('background', CF_LAB_CORES[c.cl][0]); inp.style.setProperty('color', CF_LAB_CORES[c.cl][1]); inp.title = c.tip; inp.dataset.labCl = c.cl; }
+  else { inp.style.removeProperty('background'); inp.style.removeProperty('color'); inp.title = ''; delete inp.dataset.labCl; }
+}
+const cfFmtLab = v=> (v==null || v==='') ? '' : String(v).replace('.',',');
 function getCfEntry(key){
   const defaults = { msg1_status:'Pendente', msg1_data:null, msg2_status:'Pendente', msg2_data:null, coleta_data:null, coleta_status:'Pendente' };
   const found = state.cfAcomp[key];
@@ -5947,6 +5981,7 @@ function montarDadosCfBase(rec){
     msg2_data: rec.cf_msg2_data ?? null,
     coleta_data: rec.cf_coleta_data ?? null,
     coleta_status: rec.cf_coleta_status ?? null,
+    ...Object.fromEntries(CF_LAB.map(([k])=> ['lab_'+k, rec['cf_lab_'+k] ?? null])),   // sem isto, salvar um status apagaria os resultados já gravados
   };
 }
 async function salvarCfCampo(talhaoId, campo, valor, el){
@@ -6574,6 +6609,7 @@ window.__cargaPct = pct; document.querySelectorAll('.labs-carga').forEach(el=> e
         cf_msg2_data: dcf.msg2_data ?? null,
         cf_coleta_data: dcf.coleta_data ?? null,
         cf_coleta_status: dcf.coleta_status ?? null,
+        ...Object.fromEntries(CF_LAB.map(([k])=> ['cf_lab_'+k, dcf['lab_'+k] ?? null])),
         vns_nema_lesoes: dvns.nematoide_lesoes_radiculares ?? null,
         vns_nema_galhas: dvns.nematoide_galhas ?? null,
         vns_nema_cisto: dvns.nematoide_cisto ?? null,
@@ -6709,13 +6745,14 @@ window.__cargaPct = pct; document.querySelectorAll('.labs-carga').forEach(el=> e
     });
     state.cfAcomp = {};
     RECORDS.forEach(r=>{
-      const temAlgo = r.cf_msg1_status!=null || r.cf_msg1_data!=null || r.cf_msg2_status!=null || r.cf_msg2_data!=null || r.cf_coleta_data!=null || r.cf_coleta_status!=null;
+      const temAlgo = r.cf_msg1_status!=null || r.cf_msg1_data!=null || r.cf_msg2_status!=null || r.cf_msg2_data!=null || r.cf_coleta_data!=null || r.cf_coleta_status!=null || CF_LAB.some(([k])=> r['cf_lab_'+k]!=null);
       if(!temAlgo) return;
       const key = cronogramaKey(r);
       state.cfAcomp[key] = {
         msg1_status: r.cf_msg1_status || 'Pendente', msg1_data: r.cf_msg1_data || null,
         msg2_status: r.cf_msg2_status || 'Pendente', msg2_data: r.cf_msg2_data || null,
         coleta_data: r.cf_coleta_data || null, coleta_status: r.cf_coleta_status || 'Pendente',
+        ...Object.fromEntries(CF_LAB.map(([k])=> ['lab_'+k, r['cf_lab_'+k] ?? null])),
       };
     });
     state.lmAcomp = {};
@@ -6986,7 +7023,10 @@ function verificarRendersPendentes(){
     if(viewEl && viewEl.style.display !== 'none'){
       const fn = rendersPendentes[viewId];
       delete rendersPendentes[viewId];
-      fn();
+      if(viewId==='viewColetaFoliar'){   // a aba abre na hora e a tabela (pesada) é montada logo depois
+        const c = document.getElementById('tab-coleta-foliar'); if(c && !c.querySelector('table')) c.innerHTML = '<div class="card full-card"><p class="sub">Carregando Coleta Foliar…</p></div>';
+        setTimeout(fn, 30);
+      } else fn();
     }
   });
 }
@@ -18073,7 +18113,7 @@ function cfHtmlPainel(k){
 function cfRenderPainel(){
   const el = document.getElementById('cfPainel'); if(!el) return;
   const k = cfCalcPainel(cfListaVisivel()), h = cfHtmlPainel(k);
-  if(!el.querySelector('.cf-lin')) el.innerHTML = '<div id="cfKpis"></div><div class="cf-lin"><div class="cf-card cf-mapa"><h3 style="margin:0 0 8px;">Coletas realizadas por estado</h3><div id="cfLeafletMap" style="height:430px;border-radius:8px;"></div></div><div class="cf-dir" id="cfDir"></div></div>';
+  if(!el.querySelector('.cf-lin')) el.innerHTML = '<div id="cfKpis"></div><div class="cf-lin"><div class="cf-card cf-mapa"><h3 style="margin:0 0 8px;">Coletas realizadas por estado</h3><div id="cfLeafletMap" style="border-radius:8px;"></div></div><div class="cf-dir" id="cfDir"></div></div>';
   const aviso = state.cfIdsVisiveis ? `<div class="cf-filtro-aviso" id="cfFiltroAviso">Mostrando <b>${cfListaVisivel().length}</b> de ${cfListaBase().length} talhões de soja (filtro das colunas da tabela) <button type="button" id="cfFiltroLimpar">Limpar filtros</button></div>` : '';
   el.querySelector('#cfKpis').innerHTML = aviso + h.kpis; el.querySelector('#cfDir').innerHTML = h.cards;
   const limpa = el.querySelector('#cfFiltroLimpar'); if(limpa) limpa.addEventListener('click', ()=>{ const t = document.querySelector('table[data-colfilter="cf-acomp"]'); COLFILTROS['cf-acomp'] = {}; if(t) cfAplicar(t); });
@@ -18260,6 +18300,57 @@ if(status==='Não coletado') return { cor:'#111111', fg:'#ffffff', txt:'Não col
     return dp.toISOString().slice(0,10);
   }
 
+  // uma linha da tabela (montada por função pra poder entrar aos poucos: "Mostrar mais 100")
+  const CF_LOTE_COLS = [ ['msg1_status','Msg 1 (Status)','s',CF_MSG_OPTIONS], ['msg1_data','Msg 1 (Data)','d'], ['msg2_status','Msg 2 (Status)','s',CF_MSG_OPTIONS], ['msg2_data','Msg 2 (Data)','d'], ['coleta_data','Data da coleta','d'], ['coleta_status','Status da coleta','s',CF_COLETA_STATUS_OPTIONS] ];
+  if(!state.cfRasc) state.cfRasc = {};   // alterações do "preenchimento expresso" ainda não salvas: { talhaoId: { campo: valor } }
+  const cfFmtD = v=>{ if(v && /^\d{4}-\d{2}-\d{2}$/.test(v)){ const q = v.split('-'); return q[2]+'/'+q[1]+'/'+q[0]; } return v || ''; };
+  const cfVz = v=>{ v = (v==null ? '' : String(v)).replace(/\s+/g,' ').trim(); return (v==='' || v==='—') ? '(vazio)' : v; };
+  const cfOpc = (v, ops)=> ops.includes(v) ? v : ops[0];   // um <select> sem valor válido mostra a 1ª opção
+  const cfValoresLinha = r=>{   // o que cada coluna mostra (mesma ordem da tabela): o filtro lê isto, não o DOM
+    const entry = { ...getCfEntry(cronogramaKey(r)), ...(state.cfRasc[r.id] || {}) };
+    return [ cfVz(r.cliente||'—'), cfVz(r.talhao), cfVz(r.fazenda), cfVz(r.consultor||'Sem consultor'),
+      cfVz(new Date(r.data_plantio+'T00:00:00').toLocaleDateString('pt-BR')), cfVz(r.cultivar||'—'), cfVz(fmtNum(r.area,1)),
+      cfVz(cfCelulaDias(r.data_plantio, entry.coleta_status).txt),
+      cfVz(cfOpc(entry.msg1_status, CF_MSG_OPTIONS)), cfVz(cfFmtD(entry.msg1_data||dataPrevistaCf(r.data_plantio,CF_DAP_MSG1))),
+      cfVz(cfOpc(entry.msg2_status, CF_MSG_OPTIONS)), cfVz(cfFmtD(entry.msg2_data||dataPrevistaCf(r.data_plantio,CF_DAP_MSG2))),
+      cfVz(cfFmtD(entry.coleta_data||dataPrevistaCf(r.data_plantio,CF_DAP_COLETA_PREVISTA))), cfVz(cfOpc(entry.coleta_status, CF_COLETA_STATUS_OPTIONS)), ...CF_LAB.map(()=>''), '' ];
+  };
+  let cfNomesMemo = null;   // a lista de consultores era recalculada em CADA linha (varria todos os talhões 50 vezes por página); agora uma vez por gesto
+  const cfNomesLinha = ()=>{ if(!cfNomesMemo){ cfNomesMemo = cfNomesTodos(); Promise.resolve().then(()=>{ cfNomesMemo = null; }); } return cfNomesMemo; };
+  const cfLinhaHtml = r=>{
+            const key = cronogramaKey(r);
+            const entry = { ...getCfEntry(key), ...(state.cfRasc[r.id] || {}) };
+            const celDias = cfCelulaDias(r.data_plantio, entry.coleta_status);
+            const corCons = cfCorConsultor(r.consultor||'Sem consultor', cfNomesLinha());
+            return `<tr data-cf-id="${r.id}"${state.cfRasc[r.id] ? ' class="cf-sujo"' : ''}>
+              <td class="lm-freeze cf-f1"><input type="checkbox" class="cf-sel" data-cf-id="${r.id}" aria-label="Selecionar o talhão" style="margin-right:6px;vertical-align:middle;">${cgEscH(r.cliente||'—')}</td><td class="lm-freeze cf-f2">${r.talhao}</td><td class="lm-freeze cf-f3">${r.fazenda}</td><td class="lm-freeze cf-f4"><span class="cf-cons" style="background:${corCons}26;"><span class="cf-cons-dot" style="background:${corCons}"></span>${cgEscH(r.consultor||'Sem consultor')}</span></td>
+              <td class="mono-td">${new Date(r.data_plantio+'T00:00:00').toLocaleDateString('pt-BR')}</td>
+              <td>${r.cultivar||'—'}</td>
+              <td class="mono-td">${fmtNum(r.area,1)}</td>
+              <td class="cf-dias" data-cf-id="${r.id}" style="background:${celDias.cor};color:${celDias.fg};font-weight:700;text-align:center;white-space:normal;line-height:1.2;min-width:118px;" title="${celDias.tip}">${celDias.txt}</td>
+              <td><select class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg1_status" style="${cfEstiloStatus(entry.msg1_status)}">${CF_MSG_OPTIONS.map(o=>`<option value="${o}" ${entry.msg1_status===o?'selected':''}>${o}</option>`).join('')}</select></td>
+              <td><input type="date" class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg1_data" value="${entry.msg1_data||dataPrevistaCf(r.data_plantio,CF_DAP_MSG1)}"></td>
+              <td><select class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg2_status" style="${cfEstiloStatus(entry.msg2_status)}">${CF_MSG_OPTIONS.map(o=>`<option value="${o}" ${entry.msg2_status===o?'selected':''}>${o}</option>`).join('')}</select></td>
+              <td><input type="date" class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg2_data" value="${entry.msg2_data||dataPrevistaCf(r.data_plantio,CF_DAP_MSG2)}"></td>
+              <td><input type="date" class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="coleta_data" value="${entry.coleta_data||dataPrevistaCf(r.data_plantio,CF_DAP_COLETA_PREVISTA)}"></td>
+              <td><div style="display:flex;align-items:center;gap:4px;"><select class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="coleta_status" style="${cfEstiloStatus(entry.coleta_status)}">${CF_COLETA_STATUS_OPTIONS.map(o=>`<option value="${o}" ${entry.coleta_status===o?'selected':''}>${o}</option>`).join('')}</select><button type="button" class="cf-lapis" data-cf-id="${r.id}" title="Montar a mensagem de coleta para copiar" aria-label="Montar a mensagem de coleta">✏️</button></div></td>
+              ${CF_LAB.map(([k])=>{ const c = cfLabClasse(k, entry['lab_'+k]); return `<td><input type="text" inputmode="decimal" class="cell-input cf-input cf-lab" data-cf-id="${r.id}" data-cf-campo="lab_${k}" value="${cfFmtLab(entry['lab_'+k])}" autocomplete="off"${c ? ` data-lab-cl="${c.cl}" title="${c.tip}" style="background:${CF_LAB_CORES[c.cl][0]};color:${CF_LAB_CORES[c.cl][1]};"` : ''}></td>`; }).join('')}
+              <td class="lm-freeze-right" style="white-space:nowrap;">
+                <button class="row-save cf-colar" data-cf-id="${r.id}" title="Colar os resultados da análise (do Excel)">📋 Colar</button>
+                <button class="row-save cf-save-btn" data-cf-id="${r.id}">💾 Salvar</button>
+                <span class="cf-msg" data-cf-msg-id="${r.id}"></span>
+              </td>
+            </tr>`;
+  };
+  const cfFiltroAtivo = Object.values(COLFILTROS['cf-acomp']||{}).some(st=> st && st.size);
+  const CF_PAG = 50;   // linhas por página (a tabela era a parte mais pesada da aba: uma linha por talhão, cada uma com 6 listas e 4 datas)
+  const cfFiltroAgora = ()=> Object.values(COLFILTROS['cf-acomp']||{}).some(st=> st && st.size);
+  const cfLF = ()=> state.cfIdsVisiveis ? lista.filter(r=> state.cfIdsVisiveis.has(r.id)) : lista;   // o filtro por coluna age nos dados; a tabela só pagina o resultado
+  const cfTotalPagN = ()=> Math.max(1, Math.ceil(cfLF().length / CF_PAG));
+  let cfPagAtual = Math.min(Math.max(state.cfPag || 0, 0), cfTotalPagN()-1);
+  let cfRedesenhar = ()=>{};
+  const cfFatia = ()=>{ cfPagAtual = Math.min(Math.max(cfPagAtual,0), cfTotalPagN()-1); return cfLF().slice(cfPagAtual*CF_PAG, (cfPagAtual+1)*CF_PAG); };
+
   container.innerHTML = `
   <style>
     .cf-rot{font-size:11px;text-transform:uppercase;letter-spacing:.05em;font-weight:700;color:var(--ink-soft);}
@@ -18275,9 +18366,13 @@ if(status==='Não coletado') return { cor:'#111111', fg:'#ffffff', txt:'Não col
 .cf-chip span:last-child{color:var(--ink-soft);}
 .cf-chip-cor{width:12px;height:12px;border-radius:3px;display:block;flex:none;}
 .cf-vazio{font-size:12.5px;color:var(--ink-soft);}
-.cf-lin{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start;margin-bottom:12px;}
+.cf-lin{display:flex;flex-wrap:wrap;gap:12px;align-items:stretch;margin-bottom:12px;}   /* stretch: o cartão do mapa fica com a mesma altura do bloco de cartões da direita */
 .cf-lin>.cf-card, .cf-dir>.cf-card{margin-bottom:0;}
-.cf-mapa{flex:1 1 520px;min-width:0;min-height:488px;box-sizing:border-box;}
+.cf-mapa{flex:1 1 520px;min-width:0;min-height:488px;box-sizing:border-box;display:flex;flex-direction:column;}
+.cf-mapa>div[id=cfLeafletMap]{flex:1 1 auto;min-height:430px;}
+.cf-lote{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#f3f4ea;border-radius:10px;padding:8px 10px;margin:0 0 10px;}
+.cf-lote select,.cf-lote input[type=date]{font-size:12.5px;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:#fff;}
+.cf-sujo td:not(.cf-dias){background:#fff6d6 !important;}
 .cf-dir{flex:1 1 520px;min-width:0;display:flex;flex-wrap:wrap;gap:12px;align-content:flex-start;}
 .cf-c{flex:1 1 240px;min-width:0;min-height:226px;box-sizing:border-box;}
 .cf-c h4{margin:0 0 10px;font-family:'Space Grotesk',sans-serif;font-size:13.5px;font-weight:600;color:var(--ink);}
@@ -18312,6 +18407,15 @@ if(status==='Não coletado') return { cor:'#111111', fg:'#ffffff', txt:'Não col
 .cf-leg{display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--ink-soft);}
 .cf-modal-ov{position:fixed;inset:0;background:rgba(26,32,25,.5);z-index:10000;display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;overflow:auto;}
 .cf-modal{background:var(--paper);border-radius:16px;box-shadow:0 18px 50px rgba(26,32,25,.35);padding:22px 24px;width:min(900px,100%);box-sizing:border-box;}
+.cf-lab{width:68px;text-align:right;font-variant-numeric:tabular-nums;}
+.cf-lab-th{text-align:center;white-space:nowrap;}
+.cf-lab-un{font-weight:400;font-size:10.5px;color:var(--ink-soft);}
+.cf-colar{margin-right:4px;}
+.cf-lab-leg{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:2px 0 8px;}
+.cf-lab-chip{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;}
+.cf-colar-ok{background:#111 !important;color:#fff !important;opacity:1 !important;font-weight:700;padding:11px 20px;}
+.cf-colar-ok:hover:not(:disabled){background:#333 !important;}
+.cf-colar-ok:disabled{background:#9a9a94 !important;cursor:not-allowed;}
 .cf-modal-cab{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px;}
 .cf-modal-nome{font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:22px;margin-top:2px;}
 .cf-x{all:unset;box-sizing:border-box;cursor:pointer;width:44px;height:44px;border-radius:10px;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;background:var(--paper);font-size:16px;}
@@ -18340,6 +18444,19 @@ if(status==='Não coletado') return { cor:'#111111', fg:'#ffffff', txt:'Não col
 <div class="cf-card full-card">
     <h3 style="margin:0 0 4px;">🗓️ Acompanhamento</h3>
     <p class="sub-sm" style="margin:0 0 8px;">Soja com Data de Plantio informada · ${lista.length} talhão(ões). "Dias até coleta" = Plantio + ${CF_DAP_COLETA} DAP − hoje. Na data da coleta e nos 6 dias seguintes (7 dias, contando a data) o talhão está <b>dentro do período de coleta</b>; depois disso, <b>fora do período</b> (vermelho).</p>
+    <div class="cf-lote" id="cfLote">
+      <b style="font-size:12.5px;">Preenchimento expresso</b>
+      <button type="button" class="row-save" id="cfLoteTodos">Selecionar todos os visíveis</button>
+      <button type="button" class="row-save" id="cfLoteLimpar">Limpar seleção</button>
+      <span id="cfLoteN" class="sub-sm">0 selecionados</span>
+      <select id="cfLoteCampo" aria-label="Coluna">${CF_LOTE_COLS.map(c=>`<option value="${c[0]}">${c[1]}</option>`).join('')}</select>
+      <span id="cfLoteValWrap"></span>
+      <button type="button" class="row-save" id="cfLoteAplicar">Aplicar às selecionadas</button>
+      <button type="button" class="row-save" id="cfLoteExportar" title="Fazenda · Talhão · Área · N … Ni dos talhões marcados, para colar no Excel" disabled>📤 Exportar dados</button>
+      <button type="button" class="row-save" id="cfLoteSalvar" style="margin-left:auto;">💾 Salvar tudo (0)</button>
+      <span id="cfLoteMsg" class="sub-sm"></span>
+    </div>
+    <div class="cf-lab-leg"><span class="cf-rot">Resultados da análise · soja</span>${['baixo','medio','adequado','elevado'].map(c=>`<span class="cf-lab-chip" style="background:${CF_LAB_CORES[c][0]};color:${CF_LAB_CORES[c][1]};">${CF_LAB_CORES[c][2]}</span>`).join('')}<span class="sub-sm">faixas da Referência Grower · Produtividade, Co, Mo e Ni sem referência</span></div>
     <div class="table-scroll" data-topscroll="1">
       <table data-colfilter="cf-acomp">
         <thead><tr>
@@ -18348,65 +18465,64 @@ if(status==='Não coletado') return { cor:'#111111', fg:'#ffffff', txt:'Não col
           <th>Msg 1 (Status)</th><th>Msg 1 (Data)</th>
           <th>Msg 2 (Status)</th><th>Msg 2 (Data)</th>
           <th>Data da coleta</th><th>Status da coleta</th>
+          ${CF_LAB.map(([k,rot,un])=>`<th data-cf-skip class="cf-lab-th">${rot}<br><span class="cf-lab-un">${un}</span></th>`).join('')}
           <th class="lm-freeze-right">Salvar</th>
         </tr></thead>
         <tbody>
-          ${lista.map(r=>{
-            const key = cronogramaKey(r);
-            const entry = getCfEntry(key);
-            const celDias = cfCelulaDias(r.data_plantio, entry.coleta_status);
-            const corCons = cfCorConsultor(r.consultor||'Sem consultor', cfNomesTodos());
-            return `<tr data-cf-id="${r.id}">
-              <td class="lm-freeze cf-f1">${cgEscH(r.cliente||'—')}</td><td class="lm-freeze cf-f2">${r.talhao}</td><td class="lm-freeze cf-f3">${r.fazenda}</td><td class="lm-freeze cf-f4"><span class="cf-cons" style="background:${corCons}26;"><span class="cf-cons-dot" style="background:${corCons}"></span>${cgEscH(r.consultor||'Sem consultor')}</span></td>
-              <td class="mono-td">${new Date(r.data_plantio+'T00:00:00').toLocaleDateString('pt-BR')}</td>
-              <td>${r.cultivar||'—'}</td>
-              <td class="mono-td">${fmtNum(r.area,1)}</td>
-              <td class="cf-dias" data-cf-id="${r.id}" style="background:${celDias.cor};color:${celDias.fg};font-weight:700;text-align:center;white-space:normal;line-height:1.2;min-width:118px;" title="${celDias.tip}">${celDias.txt}</td>
-              <td><select class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg1_status" style="${cfEstiloStatus(entry.msg1_status)}">${CF_MSG_OPTIONS.map(o=>`<option value="${o}" ${entry.msg1_status===o?'selected':''}>${o}</option>`).join('')}</select></td>
-              <td><input type="date" class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg1_data" value="${entry.msg1_data||dataPrevistaCf(r.data_plantio,CF_DAP_MSG1)}"></td>
-              <td><select class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg2_status" style="${cfEstiloStatus(entry.msg2_status)}">${CF_MSG_OPTIONS.map(o=>`<option value="${o}" ${entry.msg2_status===o?'selected':''}>${o}</option>`).join('')}</select></td>
-              <td><input type="date" class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="msg2_data" value="${entry.msg2_data||dataPrevistaCf(r.data_plantio,CF_DAP_MSG2)}"></td>
-              <td><input type="date" class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="coleta_data" value="${entry.coleta_data||dataPrevistaCf(r.data_plantio,CF_DAP_COLETA_PREVISTA)}"></td>
-              <td><div style="display:flex;align-items:center;gap:4px;"><select class="cell-input cf-input" data-cf-id="${r.id}" data-cf-campo="coleta_status" style="${cfEstiloStatus(entry.coleta_status)}">${CF_COLETA_STATUS_OPTIONS.map(o=>`<option value="${o}" ${entry.coleta_status===o?'selected':''}>${o}</option>`).join('')}</select><button type="button" class="cf-lapis" data-cf-id="${r.id}" title="Montar a mensagem de coleta para copiar" aria-label="Montar a mensagem de coleta">✏️</button></div></td>
-              <td class="lm-freeze-right" style="white-space:nowrap;">
-                <button class="row-save cf-save-btn" data-cf-id="${r.id}">💾 Salvar</button>
-                <span class="cf-msg" data-cf-msg-id="${r.id}"></span>
-              </td>
-            </tr>`;
-          }).join('')}
+          ${cfFatia().map(cfLinhaHtml).join('')}
         </tbody>
+        <tfoot id="cfPager"></tfoot>
       </table>
     </div>
   </div>
   `;
 
   const tabCf = container.querySelector('table[data-colfilter="cf-acomp"]');
-  if(tabCf) tabCf._cfAoFiltrar = (trs, ativo)=>{   // o filtro das colunas esconde linhas: o painel (KPIs, cartões e mapa), as listas e o PDF passam a usar só as linhas que ficaram visíveis
-    const novo = ativo ? new Set(trs.map(tr=> tr.dataset.cfId)) : null, atual = state.cfIdsVisiveis || null;
-    const igual = (!novo && !atual) || (novo && atual && novo.size===atual.size && [...novo].every(i=> atual.has(i)));
-    state.cfIdsVisiveis = novo; if(!igual) cfRenderPainel();
-  };
-  container.querySelectorAll('.cf-input').forEach(el=>{
+  if(tabCf){   // o filtro por coluna lê os DADOS (não as linhas da tela): abrir e aplicar filtro não monta a tabela inteira
+    let fonteCache = null;   // vale só dentro do mesmo gesto (aplicar filtro + redesenhar a lista de opções leem os valores duas vezes); some no microtask seguinte, então nunca fica velho
+    tabCf._cfFonte = ()=>{ if(!fonteCache){ fonteCache = { linhas: lista.map(r=> r.id), vals: lista.map(cfValoresLinha) }; Promise.resolve().then(()=>{ fonteCache = null; }); } return fonteCache; };
+    tabCf._cfAoFiltrarIds = (ids, ativo)=>{   // o painel (KPIs, cartões e mapa), as listas e o PDF passam a usar só os talhões que passaram
+      const novo = ativo ? new Set(ids) : null, atual = state.cfIdsVisiveis || null;
+      const igual = (!novo && !atual) || (novo && atual && novo.size===atual.size && [...novo].every(i=> atual.has(i)));
+      state.cfIdsVisiveis = novo;
+      if(!igual){
+        cfPagAtual = 0; state.cfPag = 0;
+        try{ cfRedesenhar(); }catch(_){}   // a tabela (50 linhas) responde na hora; o painel (KPIs, cartões, mapa) recalcula logo depois, uma vez só mesmo se vários filtros mudarem em sequência
+        clearTimeout(tabCf._cfTPainel); tabCf._cfTPainel = setTimeout(()=>{ if(document.body.contains(tabCf)) cfRenderPainel(); }, 0);
+      }
+    };
+  }
+  const cfLigar = raiz=>{   // liga os eventos das linhas (as iniciais e as que entram em "Mostrar mais")
+  raiz.querySelectorAll('.cf-input').forEach(el=>{
     el.addEventListener('change', ()=>{
+      if(/^lab_/.test(el.dataset.cfCampo)){   // resultado da análise: digitar não grava na hora, vira rascunho (amarelo) e salva no 💾 da linha ou no "Salvar tudo"
+        const v = cfParseLab(el.value);
+        if(v===undefined){ el.style.outline = '2px solid var(--red)'; setTimeout(()=> el.style.outline='', 1800); el.value = cfFmtLab(getCfEntry(cronogramaKey(RECORDS.find(r=>r.id===el.dataset.cfId) || SEM_AREA.find(r=>r.id===el.dataset.cfId) || {}))[el.dataset.cfCampo]); return; }
+        el.value = cfFmtLab(v); cfLabPintar(el);
+        (state.cfRasc[el.dataset.cfId] = state.cfRasc[el.dataset.cfId] || {})[el.dataset.cfCampo] = v;
+        const trL = el.closest('tr'); if(trL) trL.classList.add('cf-sujo'); cfLoteAtualizar(); return;
+      }
+      { const rr = state.cfRasc[el.dataset.cfId]; if(rr){ delete rr[el.dataset.cfCampo]; if(!Object.keys(rr).length){ delete state.cfRasc[el.dataset.cfId]; const tr = el.closest('tr'); if(tr) tr.classList.remove('cf-sujo'); } cfLoteAtualizar(); } }   // gravar este campo à mão tira ele do rascunho
       if(/_status$/.test(el.dataset.cfCampo)) el.style.cssText = cfEstiloStatus(el.value);   // a cor acompanha o status escolhido
       const salvando = salvarCfCampo(el.dataset.cfId, el.dataset.cfCampo, el.value || null, el);
       if(el.dataset.cfCampo==='coleta_status') salvando.then(()=> cfAtualizarLinha(el.dataset.cfId));   // depois de gravar, "dias até coleta" vira "Coletado" (ou volta a contar)
     });
   });
-  container.querySelectorAll('.cf-lapis').forEach(b=> b.addEventListener('click', ()=> cfAbrirMensagem(b.dataset.cfId)));
-  container.querySelectorAll('.cf-save-btn').forEach(btn=>{
+  raiz.querySelectorAll('.cf-lapis').forEach(b=> b.addEventListener('click', ()=> cfAbrirMensagem(b.dataset.cfId)));
+  raiz.querySelectorAll('.cf-colar').forEach(b=> b.addEventListener('click', ()=> cfAbrirColar(b.dataset.cfId)));
+  raiz.querySelectorAll('.cf-save-btn').forEach(btn=>{
     btn.addEventListener('click', async ()=>{
       const talhaoId = btn.dataset.cfId;
       const msgEl = container.querySelector(`.cf-msg[data-cf-msg-id="${talhaoId}"]`);
       const entry = {};
-      container.querySelectorAll(`.cf-input[data-cf-id="${talhaoId}"]`).forEach(el=>{ entry[el.dataset.cfCampo] = el.value || null; });
+      container.querySelectorAll(`.cf-input[data-cf-id="${talhaoId}"]`).forEach(el=>{ if(/^lab_/.test(el.dataset.cfCampo)){ const v = cfParseLab(el.value); entry[el.dataset.cfCampo] = v===undefined ? null : v; } else entry[el.dataset.cfCampo] = el.value || null; });
       const textoOriginal = btn.textContent;
       btn.disabled = true; btn.textContent = '⏳ Salvando…';
       if(msgEl) msgEl.textContent = '';
       const { data: { user } } = await sb.auth.getUser();
       const { error } = await salvarCfEntradaCompleta(talhaoId, entry, user);
       btn.disabled = false; btn.textContent = textoOriginal;
-  if(!error){ cfRenderPainel(); cfAtualizarLinha(talhaoId); }
+  if(!error){ delete state.cfRasc[talhaoId]; const trS = btn.closest('tr'); if(trS) trS.classList.remove('cf-sujo'); cfLoteAtualizar(); cfRenderPainel(); cfAtualizarLinha(talhaoId); }
       if(msgEl){
         if(error){ msgEl.textContent = '✕ Erro ao salvar — tente de novo'; msgEl.style.color = 'var(--red)'; }
         else { msgEl.textContent = '✓ Salvo com sucesso'; msgEl.style.color = 'var(--lime)'; }
@@ -18414,6 +18530,137 @@ if(status==='Não coletado') return { cor:'#111111', fg:'#ffffff', txt:'Não col
       }
     });
   });
+
+  };
+  cfLigar(container);
+  // páginas de 50 linhas: só a página atual fica na tela (menos células = aba bem mais rápida). Com filtro por coluna, todas as linhas entram e o filtro age nelas
+  const cfTb = ()=> container.querySelector('table[data-colfilter="cf-acomp"] tbody');
+  const cfPager = ()=>{
+    const rod = container.querySelector('#cfPager'); if(!rod) return;
+    const lf = cfLF(), cfTotalPag = cfTotalPagN();
+    if(lf.length <= CF_PAG){ rod.innerHTML = lf.length===lista.length ? '' : '<tr><td colspan="30" style="padding:10px;text-align:left;"><span class="sub-sm" style="position:sticky;left:10px;">'+lf.length+' de '+lista.length+' talhões (filtro por coluna ativo)</span></td></tr>'; return; }
+    const cel = '<td colspan="30" style="padding:10px;text-align:left;"><div style="position:sticky;left:10px;display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap;">';
+      const a = cfPagAtual*CF_PAG+1, b = Math.min(lf.length, (cfPagAtual+1)*CF_PAG), bt = (p, txt, off)=> '<button type="button" class="row-save" data-cf-p="'+p+'"'+(off ? ' disabled' : '')+'>'+txt+'</button>';
+      rod.innerHTML = '<tr>'+cel+bt(0,'« Primeira',cfPagAtual===0)+bt(cfPagAtual-1,'‹ Anterior',cfPagAtual===0)+'<b>Página '+(cfPagAtual+1)+' de '+cfTotalPag+'</b>'+bt(cfPagAtual+1,'Próxima ›',cfPagAtual>=cfTotalPag-1)+bt(cfTotalPag-1,'Última »',cfPagAtual>=cfTotalPag-1)+'<span class="sub-sm">Linhas '+a+'–'+b+' de '+lf.length+(lf.length!==lista.length ? ' (filtro por coluna · total '+lista.length+')' : '')+'</span></div></td></tr>';
+  };
+  const cfDesenharTabela = ()=>{ const tb = cfTb(); if(!tb) return; tb.innerHTML = cfFatia().map(cfLinhaHtml).join(''); cfLigar(tb); cfPager(); };
+  cfRedesenhar = ()=> cfDesenharTabela();
+  const cfIrPagina = p=>{ cfPagAtual = Math.min(Math.max(p,0), cfTotalPagN()-1); state.cfPag = cfPagAtual; cfDesenharTabela(); const t = container.querySelector('table[data-colfilter="cf-acomp"]'); if(t && t.scrollIntoView) t.scrollIntoView({ block:'start' }); };
+  const rodPag = container.querySelector('#cfPager');
+  if(rodPag) rodPag.addEventListener('click', e=>{ const b = e.target.closest && e.target.closest('[data-cf-p]'); if(!b || b.disabled) return; cfIrPagina(b.dataset.cfP==='v' ? cfPagAtual : parseInt(b.dataset.cfP,10)); });
+  cfPager();
+
+  // ===== Preenchimento expresso: marca linhas, escolhe coluna e valor, "Aplicar" só preenche na tela (rascunho) e "Salvar tudo" grava só as linhas alteradas
+  const cfSelecionadas = ()=> [...container.querySelectorAll('.cf-sel:checked')].filter(cb=>{ const tr = cb.closest('tr'); return tr && tr.style.display!=='none'; });
+  const cfNRasc = ()=> Object.keys(state.cfRasc).length;
+  function cfLoteAtualizar(){
+    const n = container.querySelector('#cfLoteN'), sv = container.querySelector('#cfLoteSalvar'); if(!n || !sv) return;
+    const k = cfSelecionadas().length; n.textContent = k+(k===1 ? ' selecionado' : ' selecionados');
+    sv.textContent = '💾 Salvar tudo ('+cfNRasc()+')'; sv.disabled = !cfNRasc();
+    const ex = container.querySelector('#cfLoteExportar'); if(ex){ ex.disabled = !k; ex.textContent = '📤 Exportar dados'+(k ? ' ('+k+')' : ''); }   // só exporta com talhão marcado
+  }
+  const cfLoteMsg = (t, cor)=>{ const m = container.querySelector('#cfLoteMsg'); if(m){ m.textContent = t; m.style.color = cor || ''; } };
+  const cfLoteValor = ()=>{
+    const campo = container.querySelector('#cfLoteCampo').value, def = CF_LOTE_COLS.find(c=>c[0]===campo), w = container.querySelector('#cfLoteValWrap');
+    w.innerHTML = def[2]==='s' ? '<select id="cfLoteVal" aria-label="Valor">'+def[3].map(o=>`<option value="${o}">${o}</option>`).join('')+'</select>' : '<input type="date" id="cfLoteVal" aria-label="Data">';
+  };
+  cfLoteValor(); cfLoteAtualizar();
+  container.querySelector('#cfLoteCampo').addEventListener('change', cfLoteValor);
+  container.querySelector('#cfLoteTodos').addEventListener('click', ()=>{ container.querySelectorAll('.cf-sel').forEach(cb=>{ const tr = cb.closest('tr'); cb.checked = !!tr && tr.style.display!=='none'; }); cfLoteAtualizar(); });
+  container.querySelector('#cfLoteLimpar').addEventListener('click', ()=>{ container.querySelectorAll('.cf-sel').forEach(cb=>{ cb.checked = false; }); cfLoteAtualizar(); });
+  if(tabCf) tabCf.addEventListener('change', e=>{ if(e.target.classList && e.target.classList.contains('cf-sel')) cfLoteAtualizar(); });
+  container.querySelector('#cfLoteAplicar').addEventListener('click', ()=>{
+    const sel = cfSelecionadas(), campo = container.querySelector('#cfLoteCampo').value, valor = container.querySelector('#cfLoteVal').value, ehStatus = /_status$/.test(campo);
+    if(!sel.length){ cfLoteMsg('Marque pelo menos uma linha.', 'var(--red)'); return; }
+    if(!valor){ cfLoteMsg('Escolha o valor.', 'var(--red)'); return; }
+    sel.forEach(cb=>{
+      const id = cb.dataset.cfId, tr = cb.closest('tr'), el = tr && tr.querySelector('.cf-input[data-cf-campo="'+campo+'"]'); if(!el) return;
+      el.value = valor; if(ehStatus) el.style.cssText = cfEstiloStatus(valor);
+      (state.cfRasc[id] = state.cfRasc[id] || {})[campo] = valor; tr.classList.add('cf-sujo');
+    });
+    cfLoteMsg('Preenchido em '+sel.length+' linha(s). Falta clicar em "Salvar tudo".', 'var(--ink-soft)'); cfLoteAtualizar();
+  });
+  container.querySelector('#cfLoteSalvar').addEventListener('click', async ()=>{
+    const ids = Object.keys(state.cfRasc); if(!ids.length) return;
+    const sv = container.querySelector('#cfLoteSalvar'); sv.disabled = true;
+    const { data: { user } } = await sb.auth.getUser(), falhas = []; let feitos = 0, i = 0;
+    const trabalho = async ()=>{ while(i < ids.length){ const id = ids[i++]; const { error } = await salvarCfEntradaCompleta(id, { ...state.cfRasc[id] }, user);
+      if(error){ falhas.push(id); } else { delete state.cfRasc[id]; const tr = container.querySelector('tr[data-cf-id="'+id+'"]'); if(tr){ tr.classList.remove('cf-sujo'); } cfAtualizarLinha(id); }
+      feitos++; cfLoteMsg('Salvando '+feitos+' de '+ids.length+'…', 'var(--ink-soft)'); } };
+    await Promise.all([trabalho(), trabalho(), trabalho(), trabalho()]);
+    cfRenderPainel(); cfLoteAtualizar();
+    if(falhas.length){ const nomes = falhas.slice(0,5).map(id=>{ const r = RECORDS.find(x=>x.id===id) || SEM_AREA.find(x=>x.id===id) || {}; return (r.fazenda||'')+' '+(r.talhao||id); }).join(', '); cfLoteMsg('✓ '+(ids.length-falhas.length)+' salva(s) · ✕ '+falhas.length+' com erro ('+nomes+(falhas.length>5 ? '…' : '')+'). Clique em Salvar tudo para tentar de novo.', 'var(--red)'); }
+    else cfLoteMsg('✓ '+ids.length+' linha(s) salva(s) com sucesso', 'var(--lime)');
+  });
+  // ===== Exportar dados: uma linha por talhão marcado (os visíveis), colunas separadas por tabulação como se fosse copiado do Excel, sem cabeçalho: Fazenda, Talhão, Área, N … Ni (sem Produtividade)
+  const cfLinhasExport = ids=> ids.map(id=>{
+    const rec = RECORDS.find(r=> r.id===id) || SEM_AREA.find(r=> r.id===id); if(!rec) return null;
+    const entry = { ...getCfEntry(cronogramaKey(rec)), ...(state.cfRasc[id] || {}) }, lim = t=> String(t==null ? '' : t).replace(/[\t\r\n]+/g,' ').trim();
+    const area = rec.area==null || rec.area==='' || isNaN(rec.area) ? '' : String(Math.round(rec.area*100)/100).replace('.',',');
+    return [lim(rec.fazenda), lim(rec.talhao), area, ...CF_LAB.filter(c=> c[0]!=='prod').map(c=> cfFmtLab(entry['lab_'+c[0]]))].join('\t');
+  }).filter(Boolean);
+  const cfAbrirExportar = ()=>{
+    const ids = cfSelecionadas().map(cb=> cb.dataset.cfId); if(!ids.length){ cfLoteMsg('Marque ao menos um talhão para exportar', 'var(--red)'); return; }
+    const linhas = cfLinhasExport(ids), ant = document.getElementById('cfExpModal'); if(ant) ant.remove();
+    const ov = document.createElement('div'); ov.id = 'cfExpModal'; ov.className = 'cf-modal-ov'; ov.setAttribute('role','dialog'); ov.setAttribute('aria-modal','true'); ov.setAttribute('aria-label','Exportar dados');
+    ov.innerHTML = `<div class="cf-modal" style="width:min(900px,100%)"><div class="cf-modal-cab"><div><div class="cf-rot">Exportar dados</div><div class="cf-modal-nome">${linhas.length} talhão${linhas.length===1 ? '' : 'ões'}</div><div class="s">Fazenda · Talhão · Área · ${CF_LAB.filter(c=>c[0]!=='prod').map(c=>c[1]).join(' · ')}</div></div><button type="button" class="cf-x" aria-label="Fechar" style="all:unset;cursor:pointer;font-size:20px;padding:4px 8px;">✕</button></div>
+      <textarea id="cfExpTxt" readonly rows="${Math.min(14, Math.max(3, linhas.length+1))}" wrap="off" style="width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-family:'IBM Plex Mono',monospace;font-size:12.5px;line-height:1.5;white-space:pre;overflow:auto;">${cgEscH(linhas.join('\n'))}</textarea>
+      <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:12px;"><span id="cfExpOk" class="sub-sm" style="margin-right:auto;"></span><button type="button" class="btn ghost" id="cfExpFechar">Fechar</button><button type="button" class="btn cf-colar-ok" id="cfExpCopiar">Copiar</button></div></div>`;
+    const fechar = ()=>{ ov.remove(); document.removeEventListener('keydown', esc); }, esc = e=>{ if(e.key==='Escape') fechar(); };
+    ov.addEventListener('click', e=>{ if(e.target===ov) fechar(); }); ov.querySelector('.cf-x').addEventListener('click', fechar); ov.querySelector('#cfExpFechar').addEventListener('click', fechar); document.addEventListener('keydown', esc);
+    document.body.appendChild(ov);
+    ov.querySelector('#cfExpCopiar').addEventListener('click', async ()=>{
+      const ta = ov.querySelector('#cfExpTxt'), ok = ov.querySelector('#cfExpOk'); let feito = false;
+      try{ await navigator.clipboard.writeText(linhas.join('\n')); feito = true; }catch(e){ try{ ta.focus(); ta.select(); feito = document.execCommand('copy'); }catch(x){} }
+      ok.textContent = feito ? '✓ Copiado: é só colar no Excel' : 'Não consegui copiar sozinho: selecione o texto e copie (Ctrl+C).'; ok.style.color = feito ? 'var(--lime)' : 'var(--red)';
+    });
+    ov.querySelector('#cfExpCopiar').focus();
+  };
+  { const ex = container.querySelector('#cfLoteExportar'); if(ex) ex.addEventListener('click', cfAbrirExportar); }
+  // ===== Colar os resultados da análise (do Excel) num talhão: 15 valores = Produtividade, N…Ni; 14 valores = N…Ni (sem produtividade). Vazio, "ns" e 0 ficam em branco.
+  const cfMapaColar = txt=>{
+    const linha = String(txt||'').replace(/^[\r\n]+/,'').split(/\r?\n/)[0];   // só a 1ª linha; as tabulações do fim contam (são colunas vazias)
+    if(!linha.trim()) return { cels:[], ini:0, extra:0, vazio:true };
+    const cels = linha.split('\t'), ini = cels.length>=15 ? 0 : 1;   // 15 ou mais: começa em Produtividade; senão começa em N
+    const alvo = CF_LAB.slice(ini), usadas = cels.slice(0, alvo.length), extra = cels.length - alvo.length;
+    return { cels:usadas.map((c,i)=>({ k:alvo[i][0], rot:alvo[i][1], un:alvo[i][2], bruto:c.trim(), v:cfParseLab(c) })), ini, extra: Math.max(0, extra), vazio:false };
+  };
+  const cfAbrirColar = id=>{
+    const rec = RECORDS.find(r=> r.id===id) || SEM_AREA.find(r=> r.id===id); if(!rec) return;
+    const E = cgEscH, ant = document.getElementById('cfColarModal'); if(ant) ant.remove();
+    const ov = document.createElement('div'); ov.id = 'cfColarModal'; ov.className = 'cf-modal-ov'; ov.setAttribute('role','dialog'); ov.setAttribute('aria-modal','true'); ov.setAttribute('aria-label','Colar resultados: '+rec.talhao);
+    ov.innerHTML = `<div class="cf-modal" style="width:min(860px,100%)"><div class="cf-modal-cab"><div><div class="cf-rot">Colar resultados da análise</div><div class="cf-modal-nome">${E(rec.fazenda||'—')} · ${E(rec.talhao||'—')}</div><div class="s">${E(rec.cliente||'—')}</div></div><button type="button" class="cf-x" aria-label="Fechar" style="all:unset;cursor:pointer;font-size:20px;padding:4px 8px;">✕</button></div>
+      <p class="sub-sm" style="margin:0 0 6px;">Copie a linha no Excel e cole aqui. <b>15 valores</b> começam em Produtividade; <b>14 valores</b> começam em N. Célula vazia, "ns" e 0 ficam em branco.</p>
+      <textarea id="cfColarTxt" rows="3" placeholder="Cole aqui (Ctrl+V)…" style="width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-family:inherit;font-size:14px;"></textarea>
+      <div id="cfColarPrev" style="margin-top:10px;overflow:auto;"></div>
+      <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:12px;"><span id="cfColarAv" class="sub-sm" style="margin-right:auto;"></span><button type="button" class="btn ghost" id="cfColarFechar">Cancelar</button><button type="button" class="btn cf-colar-ok" id="cfColarOk" disabled>Preencher a linha</button></div></div>`;
+    const fechar = ()=>{ ov.remove(); document.removeEventListener('keydown', esc); }, esc = e=>{ if(e.key==='Escape') fechar(); };
+    ov.addEventListener('click', e=>{ if(e.target===ov) fechar(); }); ov.querySelector('.cf-x').addEventListener('click', fechar); ov.querySelector('#cfColarFechar').addEventListener('click', fechar); document.addEventListener('keydown', esc);
+    document.body.appendChild(ov);
+    const ta = ov.querySelector('#cfColarTxt'), prev = ov.querySelector('#cfColarPrev'), av = ov.querySelector('#cfColarAv'), okB = ov.querySelector('#cfColarOk'); let mapa = null;
+    const desenhar = ()=>{
+      mapa = cfMapaColar(ta.value);
+      if(mapa.vazio){ prev.innerHTML = ''; av.textContent = ''; okB.disabled = true; return; }
+      const inval = mapa.cels.filter(c=> c.v===undefined).length;
+      prev.innerHTML = '<table style="border-collapse:collapse;font-size:12.5px;"><thead><tr>'+mapa.cels.map(c=>'<th style="padding:4px 8px;border:1px solid var(--line);text-align:center;">'+c.rot+'<br><span style="font-weight:400;font-size:10.5px;color:var(--ink-soft);">'+c.un+'</span></th>').join('')+'</tr></thead><tbody><tr>'
+        +mapa.cels.map(c=>'<td style="padding:4px 8px;border:1px solid var(--line);text-align:right;font-variant-numeric:tabular-nums;'+(c.v===undefined ? 'background:#fde4e1;color:#a02318;' : c.v===null ? 'color:var(--ink-soft);background:#f3f3ef;' : (cfLabClasse(c.k,c.v) ? 'background:'+CF_LAB_CORES[cfLabClasse(c.k,c.v).cl][0]+';color:'+CF_LAB_CORES[cfLabClasse(c.k,c.v).cl][1]+';' : ''))+'">'+(c.v===undefined ? E(c.bruto)+' ✕' : c.v===null ? '—' : cfFmtLab(c.v))+'</td>').join('')+'</tr></tbody></table>';
+      const nVal = mapa.cels.filter(c=> c.v!=null).length;
+      av.innerHTML = nVal+' valor(es) · '+(mapa.ini===0 ? 'começa em Produtividade' : 'começa em N (Produtividade não é alterada)')+(mapa.extra ? ' · <span style="color:var(--red)">'+mapa.extra+' valor(es) a mais foram ignorados</span>' : '')+(inval ? ' · <span style="color:var(--red)">'+inval+' célula(s) que não é número ficam em branco</span>' : '');
+      okB.disabled = false;
+    };
+    ta.addEventListener('input', desenhar);
+    okB.addEventListener('click', ()=>{
+      if(!mapa || mapa.vazio) return;
+      mapa.cels.forEach(c=>{
+        const v = c.v===undefined ? null : c.v, inp = container.querySelector('.cf-input[data-cf-id="'+id+'"][data-cf-campo="lab_'+c.k+'"]'); if(inp){ inp.value = cfFmtLab(v); cfLabPintar(inp); }
+        (state.cfRasc[id] = state.cfRasc[id] || {})['lab_'+c.k] = v;
+      });
+      const tr = container.querySelector('tr[data-cf-id="'+id+'"]'); if(tr) tr.classList.add('cf-sujo');
+      cfLoteAtualizar(); fechar();
+    });
+    ta.focus();
+  };
+  if(!window.__cfAvisoSaida){ window.__cfAvisoSaida = true; window.addEventListener('beforeunload', e=>{ if(state.cfRasc && Object.keys(state.cfRasc).length){ e.preventDefault(); e.returnValue = ''; } }); }
 
   cfRenderPainel();
   adicionarBotoesZoomGraficos(container);
