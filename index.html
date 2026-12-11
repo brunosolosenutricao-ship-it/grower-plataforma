@@ -13414,6 +13414,270 @@ function expPlanoExcel(plano){
   });
 }
 
+// ================= PDF "Relatório resumo" (Planejamentos salvos): por projeto, todos os talhões com linha do tempo das avaliações, plantio e responsável/parceiro; última página: divergências de plantio entre projetos =================
+const RR_PROJ = ['maximas','ladroes','vns','estr','oxc'];
+const RR_TITULO = { maximas:'Máximas Produtividades', ladroes:'Ladrões de Produtividade', vns:'Vida no Solo', estr:'Estruturação', oxc:'Óxido de Magnésio' };
+// status do plantio do talhão NAQUELE projeto: cada aba de acompanhamento guarda o seu (Máximas e Ladrões compartilham o mesmo campo)
+const rrStatusPlantio = (r,p)=>{ const v = p==='estr' ? r.estr_acomp_status_plantio : p==='vns' ? r.vns_status_plantio : p==='oxc' ? r.oxc_acomp_status_plantio : r.max_status_plantio; return (v==='Plantado' || v==='Estimativa') ? v : ''; };
+const rrRgb = h=>{ const m = String(h||'#757575').replace('#',''); return [parseInt(m.slice(0,2),16), parseInt(m.slice(2,4),16), parseInt(m.slice(4,6),16)]; };
+const rrDM = iso=> iso ? iso.slice(8,10)+'/'+iso.slice(5,7) : '';
+const rrDMA = iso=> iso ? iso.slice(8,10)+'/'+iso.slice(5,7)+'/'+iso.slice(2,4) : '';
+const rrCmpNum = (a,b)=> String(a).localeCompare(String(b),'pt-BR',{ numeric:true });
+function rrColunas(p){   // estágios do projeto, na ordem do ciclo
+  const ordem = arr=> arr.sort((a,b)=> a[1]-b[1]).map(x=> x[0]);
+  if(p==='maximas' || p==='ladroes'){ const m = new Map(); (p==='maximas' ? LM_OCORRENCIAS_MAXIMAS : LM_OCORRENCIAS_LADROES).forEach(o=>{ if(!m.has(o.estagio)) m.set(o.estagio, o.dap); }); return ordem([...m.entries()]); }
+  if(p==='vns') return ['R1/R2','R6/R7','Colheita'];
+  if(p==='estr') return ordem(Object.entries(ESTR_BLOCO_DAP).map(([k,v])=> [k, v.dap]));
+  return [OXC_DAP_COLETA+' DAP'];
+}
+// Junta tudo que o PDF mostra. filtro = { regiao, responsavel } (os mesmos seletores do painel de planejamentos salvos).
+// Com filtro, entram só os talhões que estão nos planejamentos filtrados (quem está fora de planejamento não pertence a nenhuma região/responsável).
+function rrMontar(filtro){
+  const planos = cgPlanosEstado().lista.map(cgSemColetaFoliar), f = filtro || {}, filtrando = !!(f.regiao || f.responsavel);
+  const planosF = planos.filter(p=> (!f.regiao || p.regiao===f.regiao) && (!f.responsavel || p.responsavel===f.responsavel));
+  const ocup = cgParesOcupados(planosF);
+  const hojeD = new Date(), hoje = hojeD.getFullYear()+'-'+String(hojeD.getMonth()+1).padStart(2,'0')+'-'+String(hojeD.getDate()).padStart(2,'0');
+  const pts = cgColetarPontos(RR_PROJ, new Date(2000,0,1), new Date(2100,0,1)), porP = new Map();
+  pts.forEach(p=>{ const k = cgChavePar(p.projeto,p.cliente,p.fazenda,p.talhao); if(!porP.has(k)) porP.set(k,[]); porP.get(k).push(p); });
+  const projetos = [], cap = Object.fromEntries(RR_PROJ.map(pk=> [pk, { tal:0, f:0, a:0, p:0, t:0 }]));
+  RR_PROJ.forEach(pk=>{
+    const cols = rrColunas(pk).slice(); pts.forEach(p=>{ if(p.projeto===pk && !cols.includes(p.estagio)) cols.push(p.estagio); });
+    const linhas = [];
+    RECORDS.forEach(r=>{
+      if(!rfParticipa(r,pk)) return;
+      const oc = cgOcupante(ocup, pk, r.cliente, r.fazenda, r.talhao);
+      const g0 = porP.get(cgChavePar(pk,r.cliente,r.fazenda,r.talhao)) || [];
+      const dots = cols.map(est=>{
+        const g = g0.filter(p=> p.estagio===est); if(!g.length) return null;
+        const pe = g.filter(p=> !p.exec), ds = (pe.length ? pe : g).map(p=> p.dataStr).sort();
+        if(!pe.length){ const perdido = g.every(p=> p.perdida); return { est, st: perdido ? 'p' : 'f', d: perdido ? ds[0] : ds[ds.length-1] }; }   // feito: data da execução mais recente · perdido: data prevista
+        return { est, st: ds[0] < hoje ? 'a' : 't', d: ds[0] };   // atrasado = a data planejada já passou e falta fazer
+      });
+      const n = s=> dots.filter(d=> d && d.st===s).length;
+      cap[pk].tal++; cap[pk].f += n('f'); cap[pk].a += n('a'); cap[pk].p += n('p'); cap[pk].t += n('t');   // capa: resumo global, sem filtro nenhum (todos os talhões do projeto, planejados ou não)
+      if(filtrando && !oc) return;
+      linhas.push({ cliente:r.cliente||'—', fazenda:r.fazenda||'—', talhao:r.talhao||'—', consultor:r.consultor||'', parceiro:r.responsavel_parceiro || 'Em aberto',
+        plantio:r.data_plantio||'', status:rrStatusPlantio(r,pk), emPlano:!!oc, dots, nF:n('f'), nA:n('a'), nP:n('p') });
+    });
+    linhas.sort((a,b)=> (b.emPlano-a.emPlano) || (a.emPlano ? ((b.nF-a.nF) || (a.nA-b.nA)) : 0) || rrCmpNum(a.fazenda,b.fazenda) || rrCmpNum(a.talhao,b.talhao));   // mais feitas primeiro, atrasadas por último; fora de planejamento no fim
+    if(!linhas.length) return;
+    const em = linhas.filter(l=> l.emPlano);
+    projetos.push({ pk, titulo:RR_TITULO[pk], cols, linhas, kpi:{ total:linhas.length, em:em.length, fora:linhas.length-em.length, f:em.reduce((s,l)=>s+l.nF,0), a:em.reduce((s,l)=>s+l.nA,0), p:em.reduce((s,l)=>s+l.nP,0) } });
+  });
+  // divergências: o mesmo talhão (cliente + fazenda + talhão) com data ou status de plantio diferentes de um projeto para outro
+  const porTal = new Map();
+  RECORDS.forEach(r=> RR_PROJ.forEach(pk=>{
+    if(!rfParticipa(r,pk)) return;
+    const k = [r.cliente,r.fazenda,r.talhao].join('|'); let t = porTal.get(k);
+    if(!t){ t = { cliente:r.cliente||'—', fazenda:r.fazenda||'—', talhao:r.talhao||'—', consultor:r.consultor||'', parceiro:r.responsavel_parceiro || 'Em aberto', ent:[], noFiltro:false }; porTal.set(k,t); }
+    t.ent.push({ pk, data:r.data_plantio||'', status:rrStatusPlantio(r,pk) });
+    if(cgOcupante(ocup, pk, r.cliente, r.fazenda, r.talhao)) t.noFiltro = true;
+  }));
+  const conta = (ent,campo)=>{ const m = new Map(); ent.forEach(e=>{ if(e[campo]) m.set(e[campo], (m.get(e[campo])||0)+1); }); return m; };
+  const destoa = (m,v)=>{ if(m.size<2 || !v) return false; const mx = Math.max(...m.values()), tops = [...m.values()].filter(c=> c===mx).length; return tops>1 || m.get(v)<mx; };   // empate: marca todos os envolvidos
+  const grupos = (ent,campo,fmt)=>{ const m = new Map(); ent.forEach(e=>{ if(!e[campo]) return; const v = fmt ? fmt(e[campo]) : e[campo]; if(!m.has(v)) m.set(v,[]); const l = CG_PROJ[e.pk].label; if(!m.get(v).includes(l)) m.get(v).push(l); }); return [...m.entries()].map(([v,l])=> v+' ('+l.join(', ')+')').join(' × '); };
+  const diverg = [];
+  porTal.forEach(t=>{
+    if(filtrando && !t.noFiltro) return;
+    const mD = conta(t.ent,'data'), mS = conta(t.ent,'status'), dD = mD.size>1, dS = mS.size>1; if(!dD && !dS) return;
+    diverg.push({ ...t, dD, dS, mD, mS, tipo: dD && dS ? 'DATA E STATUS' : dD ? 'DATA' : 'STATUS',
+      texto: [dS ? 'Status: '+grupos(t.ent,'status') : '', dD ? 'Data: '+grupos(t.ent,'data',rrDMA) : ''].filter(Boolean).join('\n'),
+      cel: Object.fromEntries(RR_PROJ.map(pk=> [pk, t.ent.filter(e=> e.pk===pk).map(e=> ({ data:e.data, status:e.status, x: destoa(mD,e.data) || destoa(mS,e.status) }))])) });
+  });
+  const ordP = v=>{ const i = VG_PARCEIROS.findIndex(p=> p.v===v); return i<0 ? 998 : i; };
+  diverg.sort((a,b)=> ordP(a.parceiro)-ordP(b.parceiro) || rrCmpNum(a.fazenda,b.fazenda) || rrCmpNum(a.talhao,b.talhao));
+  const capa = RR_PROJ.filter(pk=> cap[pk].tal>0 && (cap[pk].f+cap[pk].a+cap[pk].p+cap[pk].t)>0).map(pk=> ({ pk, titulo:RR_TITULO[pk], ...cap[pk], tot:cap[pk].f+cap[pk].a+cap[pk].p+cap[pk].t }));
+  return { projetos, diverg, capa, filtro:f, filtrando, nPlanos:planosF.length, agora:hojeD };
+}
+// foto de fundo da tela de login (a mesma do app), lida do CSS; sem ela o PDF usa só o verde escuro
+let rrFotoCache;
+function rrFoto(){
+  if(rrFotoCache !== undefined) return rrFotoCache;
+  rrFotoCache = null;
+  try{ for(const st of document.querySelectorAll('style')){ const m = /\.lg-bg\{[^}]*?url\(["']?(data:image\/jpe?g;base64,[A-Za-z0-9+\/=]+)/.exec(st.textContent || ''); if(m){ rrFotoCache = m[1]; break; } } }catch(e){}
+  return rrFotoCache;
+}
+// ---- desenho do PDF (A4 paisagem, mm) ----
+function rrGerarPdf(dados){
+  const { jsPDF } = window.jspdf, doc = new jsPDF({ orientation:'landscape', unit:'mm', format:'a4' });
+  const W = 297, ML = 10, MR = 287, FILL = (h)=> doc.setFillColor(...rrRgb(h)), TXT = (h)=> doc.setTextColor(...rrRgb(h)), DRW = (h)=> doc.setDrawColor(...rrRgb(h));
+  const C = { verde:'#2e9b4f', verm:'#d23b30', pret:'#111111', cinza:'#b9c2b3', linha:'#d9dfd3', tit:'#16331e', mut:'#5c6b5a', sub:'#7a847a', faixa:'#e4e9df', kpi:'#f3f6ee' };
+  const ajusta = (txt, w, tam, bold)=>{ doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(tam); let t = String(txt==null ? '' : txt); if(doc.getTextWidth(t) <= w) return t; while(t.length>1 && doc.getTextWidth(t+'…') > w) t = t.slice(0,-1); return t+'…'; };
+  const texto = (txt, x, y, o)=>{ o = o || {}; doc.setFont('helvetica', o.b ? 'bold' : 'normal'); doc.setFontSize(o.s || 8); TXT(o.c || '#1a2019'); const op = { align:o.a || 'left', baseline:o.bl || 'alphabetic' }; if(o.cs) op.charSpace = o.cs; doc.text(String(txt), x, y, op); };
+  const foto = rrFoto(), opac = a=> doc.setGState(new doc.GState({ opacity:a }));
+  // cartão branco com sombra suave e faixa na cor do responsável (talhões e divergências)
+  const cartao = (top, h, cor)=>{ FILL('#dde5d6'); doc.roundedRect(ML+1.2, top+.9, MR-ML-1.2, h-1.4, 1.8, 1.8, 'F'); FILL(cor); doc.roundedRect(ML, top+.3, 5, h-1.4, 1.8, 1.8, 'F'); FILL('#ffffff'); doc.roundedRect(ML+1.4, top+.3, MR-ML-1.4, h-1.4, 1.8, 1.8, 'F'); };
+  const kpiCard = (x, y, w, h)=>{ FILL('#dde5d6'); doc.roundedRect(x, y+.8, w, h, 2.2, 2.2, 'F'); FILL('#ffffff'); doc.roundedRect(x, y, w, h, 2.2, 2.2, 'F'); };
+  const pill = (txt, x, y, w, h, cor, fg, tam)=>{ FILL(cor); doc.roundedRect(x, y, w, h, 1.1, 1.1, 'F'); let s = tam || 6.2; doc.setFont('helvetica','bold'); doc.setFontSize(s); while(s>4.2 && doc.getTextWidth(txt) > w-1.6){ s -= .2; doc.setFontSize(s); } TXT(fg || '#ffffff'); doc.text(String(txt), x+w/2, y+h/2+s*0.1263, { align:'center' }); };   // linha de base = meio da balão + metade da altura das maiúsculas (0,72 × corpo): centraliza de verdade na vertical
+  const chipStatus = (st, x, y, w)=>{ if(st==='Plantado') pill('Plantado', x, y, w, 3.3, '#c8e6c9', '#1b3a1f', 5.6); else if(st==='Estimativa') pill('Estimativa', x, y, w, 3.3, '#fff3b0', '#6b4e00', 5.6); else pill('sem status', x, y, w, 3.3, '#eeeeee', '#888888', 5.4); };
+  const dia = (d, cx, cy, r)=>{   // bolinha da linha do tempo
+    if(d.st==='t'){ FILL('#ffffff'); DRW(C.cinza); doc.setLineWidth(.55); doc.circle(cx, cy, r-.28, 'FD'); return; }
+    FILL(d.st==='f' ? C.verde : d.st==='a' ? C.verm : C.pret); doc.circle(cx, cy, r, 'F'); DRW('#ffffff'); doc.setLineCap('round'); doc.setLineWidth(.5);
+    if(d.st==='f'){ doc.line(cx-r*.45, cy+.05, cx-r*.1, cy+r*.4); doc.line(cx-r*.1, cy+r*.4, cx+r*.5, cy-r*.35); }
+    else if(d.st==='a'){ doc.line(cx, cy-r*.5, cx, cy+r*.12); doc.setLineWidth(.7); doc.line(cx, cy+r*.5, cx, cy+r*.52); }
+    else { doc.line(cx-r*.4, cy-r*.4, cx+r*.4, cy+r*.4); doc.line(cx+r*.4, cy-r*.4, cx-r*.4, cy+r*.4); }
+  };
+  const emitido = dados.agora.toLocaleDateString('pt-BR')+' · '+dados.agora.toLocaleTimeString('pt-BR',{ hour:'2-digit', minute:'2-digit' });
+  const filtroTxt = 'Região: '+(dados.filtro.regiao || 'todas')+'  ·  Responsável: '+(dados.filtro.responsavel || 'todos');
+  let primeira = true;
+  const novaPagina = (escura)=>{ if(!primeira) doc.addPage(); primeira = false; if(!escura){ FILL('#f3f6ee'); doc.rect(0,0,297,210,'F'); } };
+  const cabecalho = (titulo, sub)=>{   // faixa verde escura com a foto do login bem suave, como a tela de entrada
+    FILL('#0d1f14'); doc.rect(0, 0, 297, 36, 'F');
+    if(foto){ opac(.2); doc.addImage(foto, 'JPEG', 0, -72, 297, 167, 'rrbg', 'FAST'); opac(1); FILL('#f3f6ee'); doc.rect(0, 36, 297, 174, 'F'); }   // a foto só vale na faixa: o resto da página volta ao fundo claro
+    texto('CENTRAL DE PROJETOS · RELATÓRIO RESUMO', ML, 10.5, { b:1, s:6.3, c:'#58ad6d', cs:1.1 });
+    texto(titulo, ML, 19.5, { b:1, s:18, c:'#ffffff' }); texto(sub, ML, 25, { s:7.3, c:'#cdd8d2' });
+    texto(filtroTxt, MR, 11, { s:7.3, c:'#cdd8d2', a:'right' }); texto('Emitido em '+emitido, MR, 15.2, { s:7.3, c:'#cdd8d2', a:'right' }); texto('Planejamentos salvos: '+dados.nPlanos, MR, 19.4, { s:7.3, c:'#cdd8d2', a:'right' });
+  };
+  const rodape = (esq, dir, esc)=>{ DRW(esc ? '#2a4132' : '#d9dfd3'); doc.setLineWidth(.2); doc.line(ML, 201, MR, 201); texto('Grower Consultoria Agronômica · Central de Projetos', ML, 205, { s:6.8, c:esc ? '#8fa596' : C.sub }); texto(dir, MR, 205, { s:6.8, c:esc ? '#8fa596' : C.sub, a:'right' }); };
+  const legenda = (y)=>{
+    texto('Legenda:', ML, y+1.2, { b:1, s:7, c:'#43503f' }); let x = ML+13;
+    [['f','Feito'],['a','Atrasado'],['p','Perdido'],['t','A fazer']].forEach(([s,l])=>{ dia({ st:s }, x+1.6, y, 1.6); texto(l, x+4, y+1.1, { s:7, c:'#43503f' }); x += 6.5 + doc.getTextWidth(l); });
+    pill('Plantado', x+1, y-1.6, 14, 3.3, '#c8e6c9', '#1b3a1f', 5.6); pill('Estimativa', x+17, y-1.6, 15, 3.3, '#fff3b0', '#6b4e00', 5.6);
+    texto('Faixa e etiqueta na cor de cada responsável/parceiro (mesmas cores da Visão Geral)', x+35, y+1.1, { s:7, c:C.sub });
+  };
+  const nota = t=> texto(t, ML, 197.5, { s:6.3, c:C.sub });
+
+  // ---------- capa: resumo global (todos os projetos, estados, responsáveis e talhões; não segue filtro) ----------
+  if(dados.capa && dados.capa.length){
+    novaPagina(true);
+    FILL('#0d1f14'); doc.rect(0, 0, 297, 210, 'F');
+    if(foto){ opac(.34); doc.addImage(foto, 'JPEG', -38, 0, 373, 210, 'rrbg', 'FAST'); opac(1); }
+    opac(.62); FILL('#08140c'); doc.rect(0, 0, 297, 210, 'F'); opac(1);
+    const pc = (v,t)=> t ? Math.round(v*1000/t)/10 : 0, fmt = v=> String(v).replace('.',',')+'%';
+    const cap = dados.capa, nC = cap.length, T = cap.reduce((a,P)=> ({ f:a.f+P.f, a:a.a+P.a, p:a.p+P.p, t:a.t+P.t, tot:a.tot+P.tot }), { f:0, a:0, p:0, t:0, tot:0 });
+    texto('CENTRAL DE PROJETOS · RELATÓRIO RESUMO', 12, 14, { b:1, s:6.8, c:'#58ad6d', cs:1.3 });
+    texto('Resumo geral', 12, 31, { b:1, s:30, c:'#ffffff' }); texto('dos projetos.', 12, 43, { b:1, s:30, c:'#58ad6d' });
+    doc.setFont('helvetica','normal'); doc.setFontSize(8.6); TXT('#cdd8d2'); doc.text(doc.splitTextToSize('Cada avaliação de cada talhão, planejado ou não. Em um olhar: o que já foi feito, o que está atrasado, o que foi perdido e o que ainda vem. Sem filtro de região, estado ou responsável.', 140), 12, 53);
+    texto('Emitido em '+emitido, 285, 14, { s:7.5, c:'#cdd8d2', a:'right' });
+    texto(fmt(pc(T.f,T.tot)), 285, 31, { b:1, s:26, c:'#ffffff', a:'right' }); texto('executado no total', 285, 37, { s:7.5, c:'#58ad6d', a:'right' });
+    const arco = (cx, cy, R, r, a0, a1, cor)=>{   // fatia de rosca (polígono)
+      const n = Math.max(2, Math.ceil((a1-a0)/(Math.PI/60))), pts = []; for(let i=0;i<=n;i++){ const a = a0+(a1-a0)*i/n; pts.push([cx+R*Math.sin(a), cy-R*Math.cos(a)]); } for(let i=n;i>=0;i--){ const a = a0+(a1-a0)*i/n; pts.push([cx+r*Math.sin(a), cy-r*Math.cos(a)]); }
+      FILL(cor); const seg = pts.slice(1).map((q,i)=> [q[0]-pts[i][0], q[1]-pts[i][1]]); doc.lines(seg, pts[0][0], pts[0][1], [1,1], 'F', true);
+    };
+    const COR = [['f','Feito','#2e9b4f'],['a','Atrasado','#d23b30'],['p','Perdido','#ffffff'],['t','A fazer','#4b5a50']];
+    const rosca = (P, cx, cy, R)=>{
+      let ang = 0; COR.forEach(([k,l,cor])=>{ const v = P[k]; if(!v) return; const a1 = ang+2*Math.PI*v/P.tot; if(v===P.tot){ FILL(cor); doc.circle(cx,cy,R,'F'); } else arco(cx, cy, R, R*.7, ang, a1, cor); ang = a1; });
+      FILL('#12261a'); doc.circle(cx, cy, R*.7-.05, 'F');
+      texto(fmt(pc(P.f,P.tot)), cx, cy+1.2, { b:1, s:12.5, c:'#ffffff', a:'center' }); texto('EXECUTADO', cx, cy+5, { s:4.2, c:'#9db1a3', a:'center' });
+    };
+    const vidro = (x, y, w, h, cor)=>{ opac(.84); FILL(cor || '#12261a'); doc.roundedRect(x, y, w, h, 4.5, 4.5, 'F'); opac(1); DRW('#2a4132'); doc.setLineWidth(.2); doc.roundedRect(x, y, w, h, 4.5, 4.5, 'S'); };
+    const gap = 4.2, cw = (285-12-gap*2)/3, ch = 45.5;
+    cap.forEach((P,i)=>{
+      const x = 12+(i%3)*(cw+gap), y = 75.7+Math.floor(i/3)*(ch+gap);
+      vidro(x, y, cw, ch);
+      texto(P.titulo, x+5, y+8.2, { b:1, s:10.5, c:'#ffffff' }); texto(P.tal+' talhões · '+P.tot+' avaliações', x+5, y+12.6, { s:6.8, c:'#9db1a3' });
+      rosca(P, x+5+13.7, y+14.4+13.7, 13.7);
+      COR.forEach(([k,l,cor],j)=>{ const yy = y+19.6+j*6.1; FILL(cor); doc.circle(x+40.5, yy-.9, 1.2, 'F'); texto(l, x+43.5, yy, { s:7.6, c:'#e7efe9' }); texto(P[k]+' · '+fmt(pc(P[k],P.tot)), x+cw-5, yy, { b:1, s:7.6, c:'#ffffff', a:'right' }); DRW('#24382b'); doc.setLineWidth(.12); doc.line(x+39, yy+1.9, x+cw-5, yy+1.9); });
+    });
+    if(nC<=5){   // destaque: o projeto com mais avaliações atrasadas
+      const i = nC, x = 12+(i%3)*(cw+gap), y = 75.7+Math.floor(i/3)*(ch+gap), A = cap.slice().sort((a,b)=> b.a-a.a)[0];
+      vidro(x, y, cw, ch, '#1c4a2b'); texto('ATENÇÃO', x+6, y+11, { b:1, s:6.8, c:'#58ad6d', cs:1.3 });
+      doc.setFont('helvetica','bold'); doc.setFontSize(10); TXT('#ffffff');
+      if(A.a>0){ doc.text(doc.splitTextToSize(A.titulo+' concentra o maior atraso: '+A.a+' avaliações ('+fmt(pc(A.a,A.tot))+' do projeto).', cw-12), x+6, y+19); texto('Atrasadas no total: '+T.a+' ('+fmt(pc(T.a,T.tot))+' de todas as avaliações)', x+6, y+ch-6, { s:7, c:'#9be2a8' }); }
+      else doc.text('Nenhuma avaliação atrasada em nenhum projeto.', x+6, y+19);
+    }
+    { const y = 75.7+Math.ceil(Math.max(nC+(nC<=5?1:0),1)/3)*(ch+gap)+1.4; vidro(12, y, 273, 22);
+      texto('TOTAL DE TODOS OS PROJETOS', 18, y+8, { b:1, s:8, c:'#ffffff' }); texto(T.tot+' avaliações · '+fmt(pc(T.f,T.tot))+' executadas · '+fmt(pc(T.a,T.tot))+' atrasadas · '+fmt(pc(T.p,T.tot))+' perdidas · '+fmt(pc(T.t,T.tot))+' a fazer', 279, y+8, { s:7.5, c:'#9db1a3', a:'right' });
+      const w = 261; FILL('#3a4a40'); doc.roundedRect(18, y+12.5, w, 3, 1.5, 1.5, 'F');
+      doc.saveGraphicsState(); doc.roundedRect(18, y+12.5, w, 3, 1.5, 1.5); doc.clip(); doc.discardPath(); let bx = 18; [[T.f,'#2e9b4f'],[T.a,'#d23b30'],[T.p,'#ffffff']].forEach(([v,cor])=>{ if(!v) return; const ww = w*v/T.tot; FILL(cor); doc.rect(bx, y+12.5, ww, 3, 'F'); bx += ww; }); doc.restoreGraphicsState(); }
+    texto('Feito + Atrasado + Perdido + A fazer = 100% das avaliações. Atrasado: data prevista já passou e a avaliação não foi feita. Perdido: marcada como "Avaliação perdida". A fazer: data prevista ainda não chegou.', 12, 198, { s:6.1, c:'#6f857a' });
+    rodape('', 'Resumo geral', true);
+  }
+  // ---------- páginas dos projetos ----------
+  const X = { num:18, tal:19.5, cli:56, con:86, par:103, pl:132, tl:156, fei:MR-3 };
+  dados.projetos.forEach(P=>{
+    const RH = 10.5, cap1 = 13, cap = 13, fatias = [P.linhas.slice(0,cap1)]; for(let i=cap1; i<P.linhas.length; i+=cap) fatias.push(P.linhas.slice(i, i+cap));
+    const nCol = P.cols.length, cw = Math.min(119/nCol, 28);
+    fatias.forEach((rows, pi)=>{
+      novaPagina();
+      cabecalho(P.titulo+(pi ? ' (continuação)' : ''), 'Avaliações por talhão · linha do tempo, responsável e plantio desta aba de acompanhamento');
+      let y = pi===0 ? 29 : 41;
+      if(pi===0){
+        const k = P.kpi, bw = (MR-ML-15)/6, caixas = [[k.total,'Talhões no projeto',C.tit],[k.em,'Em planejamento',C.tit],[dados.filtrando ? '—' : k.fora, dados.filtrando ? 'Fora (oculto pelo filtro)' : 'Fora de planejamento',C.tit],[k.f,'Avaliações feitas',C.verde],[k.a,'Atrasadas',C.verm],[k.p,'Perdidas',C.pret]];
+        caixas.forEach((b,i)=>{ const x = ML+i*(bw+3); kpiCard(x, y, bw, 11.5); texto(b[0], x+3, y+6.6, { b:1, s:13, c:b[2] }); texto(String(b[1]).toUpperCase(), x+3, y+10, { s:5.8, c:C.mut }); });
+        y += 15.5;
+      }
+      legenda(y+1.6); y += 7;
+      // cabeçalho da tabela
+      DRW('#1f4d2b'); doc.setLineWidth(.4); doc.line(ML, y+6, MR, y+6);
+      [['TALHÃO · FAZENDA',X.tal],['CLIENTE',X.cli],['CONSULTOR',X.con],['RESP./PARCEIRO',X.par],['PLANTIO',X.pl]].forEach(([t,x])=> texto(t, x, y+4.2, { b:1, s:6, c:C.mut }));
+      P.cols.forEach((c,i)=> texto(c, X.tl+cw*(i+.5), y+4.2, { b:1, s:6, c:C.mut, a:'center' })); texto('FEITAS', X.fei, y+4.2, { b:1, s:6, c:C.mut, a:'right' });
+      y += 7;
+      rows.forEach((l, ri)=>{
+        const top = y+ri*RH, cor = vgParceiroCor(l.parceiro === 'Em aberto' ? '' : l.parceiro), cy = top+4.3;
+        cartao(top, RH, cor);   // cartão branco com faixa na cor do responsável/parceiro
+        texto(pi*0+ (ri+1+(pi ? cap1+(pi-1)*cap : 0)), X.num, top+5.6, { s:6.3, c:'#9aa596', a:'right' });
+        texto(ajusta(l.talhao, 35, 8, true), X.tal, top+4.6, { b:1, s:8, c:C.tit }); texto(ajusta(l.fazenda, 35, 6.4), X.tal, top+8, { s:6.4, c:'#6b7868' });
+        texto(ajusta(l.cliente, 29, 7), X.cli, top+6, { s:7 }); texto(ajusta(l.consultor, 16, 7), X.con, top+6, { s:7 });
+        pill(l.parceiro, X.par, top+3.2, 27, 4.4, cor, '#ffffff', 6.2);
+        if(l.plantio){ texto(rrDMA(l.plantio).slice(0,6)+'20'+l.plantio.slice(2,4), X.pl, top+4.6, { s:7 }); chipStatus(l.status, X.pl, top+5.6, 15); }
+        else pill('sem data', X.pl, top+3.6, 14, 3.4, '#eeeeee', '#888888', 5.6);
+        if(!l.emPlano){
+          FILL('#f1f2ef'); DRW('#c3c9bf'); doc.setLineWidth(.2); doc.setLineDashPattern([.8,.6],0); doc.roundedRect(X.tl, top+2, 119, RH-4, 1.4, 1.4, 'FD'); doc.setLineDashPattern([],0);
+          texto('Fora de planejamento de viagem', X.tl+4, top+RH/2+1.1, { s:7.5, c:C.sub }); texto('—', X.fei, top+6, { s:7, c:'#aab3a6', a:'right' });
+        } else if(!l.dots.some(Boolean)){
+          texto(l.plantio ? 'Sem avaliações calculadas' : 'Sem data de plantio: avaliações não calculadas', X.tl, top+6, { s:7, c:C.sub }); texto('—', X.fei, top+6, { s:7, c:'#aab3a6', a:'right' });
+        } else {
+          l.dots.forEach((d,i)=>{ if(i && l.dots[i-1] && d){ const a = l.dots[i-1]; DRW(a.st==='f' && d.st==='f' ? C.verde : C.linha); doc.setLineWidth(.7); doc.line(X.tl+cw*(i-.5), cy, X.tl+cw*(i+.5), cy); } });
+          l.dots.forEach((d,i)=>{ const cx = X.tl+cw*(i+.5); if(!d){ texto('–', cx, cy+1, { s:8, c:'#c0c7bc', a:'center' }); return; } dia(d, cx, cy, 2.1); texto(rrDM(d.d), cx, cy+5.1, { s:5.8, b:d.st==='a'||d.st==='p', c: d.st==='a' ? C.verm : d.st==='p' ? C.pret : d.st==='f' ? '#2e7d46' : '#6b7868', a:'center' }); });
+          texto(l.nF+'/'+l.dots.filter(Boolean).length, X.fei, top+6, { b:1, s:7.5, c:'#2e7d46', a:'right' });
+        }
+      });
+      nota('Ordem: mais avaliações feitas primeiro, com atraso por último, fora de planejamento no fim. Contagens por ponto da linha do tempo. Data de plantio e status vêm da aba de acompanhamento deste projeto.');
+      rodape('', P.titulo+' · Página '+(pi+1)+' de '+fatias.length);
+    });
+  });
+
+  // ---------- última página: divergências ----------
+  const D = dados.diverg, RHD = 14, capD1 = 9, capD = 11, fatD = [D.slice(0,capD1)]; for(let i=capD1; i<D.length; i+=capD) fatD.push(D.slice(i, i+capD));
+  const XD = { num:18, tal:19.5, cli:54, con:82, par:98, pj:126, pw:22, tx:238 };
+  fatD.forEach((rows, pi)=>{
+    novaPagina();
+    cabecalho('Divergências de plantio entre projetos'+(pi ? ' (continuação)' : ''), 'Mesmo talhão com data ou status de plantio diferentes de um projeto para outro · ajuste na aba de acompanhamento indicada');
+    let y = pi===0 ? 29 : 41;
+    if(pi===0){
+      const so = (a)=> D.filter(d=> d.tipo===a).length, caixas = [[D.length,'Talhões com divergência',C.tit],[so('STATUS'),'Só status',C.tit],[so('DATA'),'Só data',C.tit],[so('DATA E STATUS'),'Data e status',C.tit]], bw = (MR-ML-9)/4;
+      caixas.forEach((b,i)=>{ const x = ML+i*(bw+3); kpiCard(x, y, bw, 11.5); texto(b[0], x+3, y+6.6, { b:1, s:13, c:b[2] }); texto(String(b[1]).toUpperCase(), x+3, y+10, { s:5.8, c:C.mut }); });
+      y += 15.5;
+    }
+    texto('Como ler:', ML, y+1.2, { b:1, s:7, c:'#43503f' }); FILL('#fdecea'); DRW(C.verm); doc.setLineWidth(.4); doc.roundedRect(ML+13, y-1.6, 14, 4.2, 1, 1, 'FD'); texto('dd/mm/aa', ML+20, y+1.3, { s:6, c:'#a02318', a:'center' });
+    texto('célula em vermelho = valor que destoa dos outros projetos (editar na aba daquele projeto) · "—" = talhão não está nesse projeto', ML+30, y+1.2, { s:7, c:C.sub });
+    y += 5.5;
+    DRW('#1f4d2b'); doc.setLineWidth(.4); doc.line(ML, y+6, MR, y+6);
+    [['TALHÃO · FAZENDA',XD.tal],['CLIENTE',XD.cli],['CONSULTOR',XD.con],['RESP./PARCEIRO',XD.par],['O QUE DIVERGIU',XD.tx]].forEach(([t,x])=> texto(t, x, y+4.2, { b:1, s:6, c:C.mut }));
+    RR_PROJ.forEach((pk,i)=> texto(RR_TITULO[pk].replace(' Produtividades','').replace(' de Produtividade','').toUpperCase(), XD.pj+XD.pw*(i+.5)+i*.0, y+4.2, { b:1, s:5.6, c:C.mut, a:'center' }));
+    y += 7;
+    if(!rows.length){ texto('Nenhuma divergência encontrada: todos os talhões têm a mesma data e o mesmo status de plantio em todos os projetos.', ML+2, y+8, { b:1, s:9, c:C.verde }); }
+    rows.forEach((d, ri)=>{
+      const top = y+ri*RHD, cor = vgParceiroCor(d.parceiro==='Em aberto' ? '' : d.parceiro);
+      cartao(top, RHD, cor);
+      texto(ri+1+(pi ? capD1+(pi-1)*capD : 0), XD.num, top+7.4, { s:6.3, c:'#9aa596', a:'right' });
+      texto(ajusta(d.talhao, 33, 8, true), XD.tal, top+6, { b:1, s:8, c:C.tit }); texto(ajusta(d.fazenda, 33, 6.4), XD.tal, top+9.6, { s:6.4, c:'#6b7868' });
+      texto(ajusta(d.cliente, 27, 7), XD.cli, top+7.6, { s:7 }); texto(ajusta(d.consultor, 15, 7), XD.con, top+7.6, { s:7 });
+      pill(d.parceiro, XD.par, top+4.8, 26, 4.4, cor, '#ffffff', 6.2);
+      RR_PROJ.forEach((pk,i)=>{
+        const x = XD.pj+XD.pw*i+1, cel = d.cel[pk] || [];
+        if(!cel.length){ texto('—', x+XD.pw/2-1, top+7.8, { s:8, c:'#c0c7bc', a:'center' }); return; }
+        const ver = cel.slice(0,2), h = ver.length===1 ? 10 : 12.4, y0 = top+(RHD-h)/2;
+        if(cel.some(c=> c.x)){ FILL('#fdecea'); DRW(C.verm); doc.setLineWidth(.4); doc.roundedRect(x, y0-.4, XD.pw-2, h+.8, 1.3, 1.3, 'FD'); }
+        ver.forEach((c,j)=>{ const yy = y0+j*6; texto(c.data ? rrDMA(c.data) : 'sem data', x+(XD.pw-2)/2, yy+3.4, { b:c.x, s:6.4, c: c.x ? '#a02318' : '#1a2019', a:'center' }); chipStatus(c.status, x+(XD.pw-2)/2-7.5, yy+4.3, 15); });
+        if(cel.length>2) texto('+'+(cel.length-2), x+XD.pw-3, y0+2.5, { s:5.5, c:C.sub, a:'right' });
+      });
+      pill(d.tipo, XD.tx, top+1.6, d.tipo.length*1.55+4, 3.3, '#111111', '#ffffff', 5.4);
+      doc.setFont('helvetica','normal'); doc.setFontSize(6.2); TXT('#43503f');
+      doc.splitTextToSize(d.texto, MR-XD.tx).slice(0,4).forEach((ln,j)=> doc.text(ln, XD.tx, top+7.2+j*2.7));
+    });
+    nota('Ordem: pela lista de responsáveis/parceiros da Visão Geral (faixa colorida). Diverge = data ou status diferente em pelo menos dois projetos do mesmo talhão (cliente + fazenda + talhão); status em branco não conta. Empate: todos os envolvidos ficam em vermelho.');
+    rodape('', 'Divergências · Página '+(pi+1)+' de '+fatD.length);
+  });
+  const dt = dados.agora; return { doc, nomeArq:'Relatorio_resumo_planejamentos_'+dt.getFullYear()+'-'+String(dt.getMonth()+1).padStart(2,'0')+'-'+String(dt.getDate()).padStart(2,'0')+'.pdf' };
+}
+async function rrExportarResumo(){
+  if(!(window.jspdf && window.jspdf.jsPDF)){ alert('A biblioteca de PDF ainda não carregou. Recarregue a página e tente de novo.'); return; }
+  try{ await cgPlanosCarregar(); const r = rrGerarPdf(rrMontar(state.planosFiltro || {})); r.doc.save(r.nomeArq); }
+  catch(e){ console.error(e); alert('Não foi possível gerar o PDF resumo: '+(e.message||e)); }
+}
+
 function cgRenderPlanosSalvos(){
   const el = document.getElementById('vgPlanosSalvos'); if(!el) return;
   const st = cgPlanosEstado();
@@ -13475,10 +13739,11 @@ function cgRenderPlanosSalvos(){
     </div>`;
   }).join('');
   el.innerHTML = css+`<div class="pl-sec"><div class="pl-cab"><h3>Planejamentos salvos <span>· ${st.lista.length}</span></h3>
-      ${st.lista.length>1 ? `<div class="pl-filtros"><select data-filtro="regiao"><option value="">Região: todas</option>${regioes.map(r=>`<option value="${cgEscH(r)}" ${f.regiao===r?'selected':''}>${cgEscH(r)}</option>`).join('')}</select><select data-filtro="responsavel"><option value="">Responsável: todos</option>${resps.map(r=>`<option value="${cgEscH(r)}" ${f.responsavel===r?'selected':''}>${cgEscH(r)}</option>`).join('')}</select></div>` : ''}</div>
+      ${st.lista.length>1 ? `<div class="pl-filtros"><select data-filtro="regiao"><option value="">Região: todas</option>${regioes.map(r=>`<option value="${cgEscH(r)}" ${f.regiao===r?'selected':''}>${cgEscH(r)}</option>`).join('')}</select><select data-filtro="responsavel"><option value="">Responsável: todos</option>${resps.map(r=>`<option value="${cgEscH(r)}" ${f.responsavel===r?'selected':''}>${cgEscH(r)}</option>`).join('')}</select></div>` : ''}<button type="button" class="btn ghost" id="plResumoPdf" title="PDF resumo: todos os talhões de cada projeto com a linha do tempo das avaliações, o plantio e o responsável/parceiro, mais a página de divergências">📄 PDF resumo</button></div>
     ${st.lista.length ? `<div class="pl-grade">${cards || '<div class="pl-vazio">Nenhum planejamento com esses filtros.</div>'}</div>` : '<div class="pl-vazio">Nenhum planejamento salvo ainda. No Cronograma, marque semanas, clique em Planejar e use Salvar planejamento.</div>'}</div>`;
   if(!window.__plMenuDoc){ window.__plMenuDoc = true; document.addEventListener('click', e=>{ if(!(e.target.closest && e.target.closest('.pl-exp'))) document.querySelectorAll('.pl-menu').forEach(m=>{ m.hidden = true; }); }); }
   el.onclick = async e=>{
+    if(e.target.closest && e.target.closest('#plResumoPdf')){ rrExportarResumo(); return; }
     const bt = e.target.closest && e.target.closest('button[data-acao]'); if(!bt) return;
     const card = bt.closest('.pl-card'), id = card && card.dataset.id, plano = st.lista.find(p=> String(p.id)===id); if(!plano) return;
     const acao = bt.dataset.acao;
