@@ -12281,6 +12281,17 @@ async function cgPlanosSalvar(reg){
   const st = cgPlanosEstado(), agora = new Date().toISOString();
   // regra: o mesmo projeto do mesmo talhão só pode estar em UM planejamento. Confere no banco (não só na tela), porque outra pessoa pode ter salvo um planejamento no meio tempo.
   let outros = null; try{ const r0 = await sb.from('planejamentos').select('id,regiao,responsavel,itens'); if(!r0.error) outros = r0.data || []; }catch(e0){}   // se a conferência em si falhar (rede), não trava o salvar
+  // transferência (Planejar): os pares que vieram de outros planejamentos saem de lá DEPOIS que o novo for salvo; a conferência já considera essa saída
+  const saidas = [];
+  if(outros && reg.transferir && reg.transferir.length){
+    const meus = new Set((reg.itens || []).map(it=> cgChavePar(it.projeto,it.cliente,it.fazenda,it.talhao))), quer = new Set(reg.transferir);
+    outros = outros.map(pl=>{
+      if(reg.id && pl.id===reg.id) return pl;
+      const fica = (pl.itens || []).filter(it=> !(it.projeto && quer.has(cgChavePar(it.projeto,it.cliente,it.fazenda,it.talhao)) && meus.has(cgChavePar(it.projeto,it.cliente,it.fazenda,it.talhao))));
+      if(fica.length===(pl.itens || []).length) return pl;
+      saidas.push({ id:pl.id, itens:fica }); return { ...pl, itens:fica };
+    });
+  }
   if(outros){ const conf = cgConflitosDePares(reg.itens, outros, reg.id); if(conf.length){ const err = new Error(cgTextoConflitos(conf)); err.conflito = true; throw err; } }
   const montar = comFiltros=>{
     if(reg.id){   // atualizar: só manda o que veio
@@ -12296,6 +12307,11 @@ async function cgPlanosSalvar(reg){
   let res = await montar(CG_FILTROS_COL);
   if(res.error && CG_FILTROS_COL && /filtros/i.test(res.error.message || '')){ CG_FILTROS_COL = false; res = await montar(false); }
   const { data, error } = res; if(error) throw error;
+  for(const sd of saidas){
+    const { error:e2 } = await sb.from('planejamentos').update({ itens:sd.itens, atualizado_em:agora }).eq('id',sd.id);
+    if(e2) throw new Error('O planejamento novo foi salvo, mas não consegui tirar os talhões do planejamento antigo: '+(e2.message||e2)+'. Abra o antigo e tire-os à mão.');
+    const j = st.lista.findIndex(p=>p.id===sd.id); if(j>=0) st.lista[j] = { ...st.lista[j], itens:sd.itens, atualizado_em:agora };
+  }
   const i = st.lista.findIndex(p=>p.id===data.id); if(i>=0) st.lista[i] = data; else st.lista.unshift(data);
   st.carregado = true; st.erro = null;
   cgRenderPlanosSalvos();
@@ -12384,6 +12400,28 @@ function cgDialogoPlano(cfg){
 }
 
 // ---------- quadro Planejar (independente: abre do Cronograma ou de um card salvo) ----------
+// Aviso do Planejar: talhões das semanas marcadas que já estão em outros planejamentos. Devolve 'transferir' | 'seguir' (sem transferir) | 'cancelar'
+function cgPerguntarTransferir(lista, planos){
+  return new Promise(res=>{
+    const E = cgEscH, porPlano = new Map();
+    lista.forEach(x=>{ const k = x.plano.id; if(!porPlano.has(k)) porPlano.set(k, []); porPlano.get(k).push(x); });
+    const nomeP = (pl,pid)=> '“'+E(pl.regiao || 'Planejamento')+'”'+(pl.responsavel ? ' ('+E(pl.responsavel)+')' : '');
+    const blocos = [...porPlano.entries()].map(([pid, xs])=>{
+      const pl = (planos || []).find(p=>p.id===pid) || xs[0].plano, tot = ((planos || []).find(p=>p.id===pid) || {}).itens, restam = tot ? tot.length - tot.filter(it=> it.projeto && xs.some(x=> cgChavePar(x.projeto,x.cliente,x.fazenda,x.talhao)===cgChavePar(it.projeto,it.cliente,it.fazenda,it.talhao))).length : null;
+      const linhas = xs.map(x=> '<li><b>'+E(x.fazenda)+' · '+E(x.talhao)+'</b> <span style="color:#5f5e5a">('+E(CG_PROJ[x.projeto] ? CG_PROJ[x.projeto].label : x.projeto)+')</span></li>').join('');
+      return '<div style="margin:10px 0"><div style="font-weight:700">Está em '+nomeP(pl,pid)+' · '+xs.length+(xs.length===1?' item':' itens')+'</div><ul style="margin:4px 0 0 18px;padding:0;font-size:12.5px;max-height:150px;overflow:auto">'+linhas+'</ul>'+(restam!=null ? '<div style="font-size:11.5px;color:#5f5e5a;margin-top:3px">O planejamento continua existindo, com os outros '+restam+(restam===1?' item':' itens')+' dele.</div>' : '')+'</div>';
+    }).join('');
+    const ov = document.createElement('div'); ov.className = 'cp-overlay'; ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:7100;display:flex;align-items:center;justify-content:center;padding:3vh 2vw';
+    ov.innerHTML = '<div role="dialog" aria-modal="true" style="background:var(--paper,#fff);border-radius:14px;width:min(94vw,620px);max-height:88vh;display:flex;flex-direction:column;box-shadow:0 10px 40px rgba(0,0,0,.4)">'
+      +'<div style="padding:16px 20px 6px;font-size:16px;font-weight:700">⚠️ Atenção: estes talhões já estão em outros planejamentos</div>'
+      +'<div style="padding:0 20px 8px;font-size:12.5px;color:#5f5e5a">Os talhões que você selecionou nas semanas marcadas estão em planejamentos que já foram salvos.</div>'
+      +'<div style="padding:0 20px;overflow:auto;flex:1">'+blocos+'<div style="font-size:12px;background:#e6f1fb;color:#0c447c;border-radius:8px;padding:8px 10px;margin:8px 0">Ao transferir, eles vão para a lista “A planejar” deste quadro. O que já foi executado fica travado no dia em que foi feito. Os talhões só saem do planejamento antigo quando você salvar este.</div></div>'
+      +'<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;padding:12px 20px 16px;border-top:1px solid var(--line,#ddd)"><button type="button" class="btn ghost" data-r="cancelar">Cancelar</button><button type="button" class="btn ghost" data-r="seguir" title="Abre o quadro só com o que não está em nenhum outro planejamento">Continuar sem transferir</button><button type="button" class="btn btn-preto" data-r="transferir">Transferir todos para este</button></div></div>';
+    const fim = r=>{ ov.remove(); document.removeEventListener('keydown', esc, true); res(r); }, esc = e=>{ if(e.key==='Escape'){ e.stopPropagation(); fim('cancelar'); } };
+    ov.addEventListener('click', e=>{ const b = e.target.closest('[data-r]'); if(b) fim(b.dataset.r); });
+    document.addEventListener('keydown', esc, true); document.body.appendChild(ov);
+  });
+}
 function cgFecharPlanejador(){ const d = document.getElementById('cpDlg'); if(d) d.remove(); const o = document.getElementById('cgPlanOverlay'); if(o) o.remove(); document.removeEventListener('keydown', cgEscPlanejador); }
 function cgEscPlanejador(e){ if(e.key!=='Escape') return; if(document.getElementById('rtOv')) return; /* com a rota da semana aberta, o Esc fecha só ela */ const d = document.getElementById('cpDlg'); if(d){ d.remove(); return; } cgFecharPlanejador(); }
 // cfg: { semanas:[domingos], grupos:[{id,projeto,cliente,fazenda,talhao,estado,dataStr,faixa,statusPlantio,avaliacoes}], colocado:{id:dia}, motivos:{id:texto},
@@ -13126,8 +13164,8 @@ const base = plano || {}, naLista = grupos.filter(g=> !(g.id in colocado)).lengt
       resumo: { ...cgPlanoResumo(itens, cfg.semanas), semDia:naLista },
       textoOk: modo==='atualizar' ? 'Atualizar' : 'Salvar',
       onOk: async v=>{
-        plano = await cgPlanosSalvar({ id: modo==='atualizar' ? plano.id : null, regiao:v.regiao, responsavel:v.responsavel, subtitulo:v.subtitulo, criado_em:v.criado_em, semanas:cfg.semanas, itens, filtros:cfg.filtros });
-        revisao = null; info = ''; resumoTxt = 'Planejamento salvo ✓'; desenhar();
+        plano = await cgPlanosSalvar({ id: modo==='atualizar' ? plano.id : null, regiao:v.regiao, responsavel:v.responsavel, subtitulo:v.subtitulo, criado_em:v.criado_em, semanas:cfg.semanas, itens, filtros:cfg.filtros, transferir:cfg.transferir });
+        cfg.transferir = null; revisao = null; info = ''; resumoTxt = 'Planejamento salvo ✓'; desenhar();
       },
     });
   };
@@ -14035,10 +14073,19 @@ function abrirCronogramaGeral(ctxKey){
     const semanas = [...semSel].sort(), ints = semanas.map(cgSeteDias);
     const noIntervalo = ds=> ints.some(d=> d[0]<=ds && ds<=d[6]);
     const ocup = cgParesOcupados(cgPlanosEstado().lista), jaTem = p=> !!cgOcupante(ocup, p.projeto, p.cliente, p.fazenda, p.talhao);   // o mesmo projeto do mesmo talhão não entra em dois planejamentos
-    const doQuadro = pontos.filter(p=> passa(p,null) && noIntervalo(p.dataStr)), foraN = new Set(doQuadro.filter(jaTem).map(p=> cgChavePar(p.projeto,p.cliente,p.fazenda,p.talhao))).size;   // mesmos filtros do calendário; só as semanas marcadas
-    const { pendentes, executados } = cgGruposDePontos(doQuadro.filter(p=> !jaTem(p)));
+    const doQuadro = pontos.filter(p=> passa(p,null) && noIntervalo(p.dataStr));   // mesmos filtros do calendário; só as semanas marcadas
+    let transferir = null;
+    const emOutros = new Map();   // par → { projeto, cliente, fazenda, talhao, plano }
+    doQuadro.forEach(p=>{ const k = cgChavePar(p.projeto,p.cliente,p.fazenda,p.talhao); if(emOutros.has(k)) return; const o = cgOcupante(ocup, p.projeto, p.cliente, p.fazenda, p.talhao); if(o && o.id) emOutros.set(k, { projeto:p.projeto, cliente:p.cliente, fazenda:p.fazenda, talhao:p.talhao, plano:o }); });
+    if(emOutros.size){
+      const r = await cgPerguntarTransferir([...emOutros.values()], cgPlanosEstado().lista);
+      if(r==='cancelar') return;
+      if(r==='transferir') transferir = [...emOutros.keys()];
+    }
+    const jaTem2 = p=> !transferir && jaTem(p), foraN = transferir ? 0 : emOutros.size;
+    const { pendentes, executados } = cgGruposDePontos(doQuadro.filter(p=> !jaTem2(p)));
     pendentes.forEach((g,i)=> g.id = i); executados.forEach((g,i)=> g.id = 'x'+i);
-    cgAbrirPlanejador({ semanas, grupos:pendentes, executados, filtros:Object.fromEntries(FILTROS.map(f=> [f.k,[...F[f.k]]])), info: foraN ? (foraN===1 ? '1 projeto de talhão que já está em outro planejamento ficou de fora deste quadro.' : foraN+' projetos de talhões que já estão em outro planejamento ficaram de fora deste quadro.') : '' });   // os filtros usados ficam guardados no planejamento (pra avisar de talhão novo nas semanas)
+    cgAbrirPlanejador({ semanas, grupos:pendentes, executados, transferir, filtros:Object.fromEntries(FILTROS.map(f=> [f.k,[...F[f.k]]])), info: foraN ? (foraN===1 ? '1 projeto de talhão que já está em outro planejamento ficou de fora deste quadro.' : foraN+' projetos de talhões que já estão em outro planejamento ficaram de fora deste quadro.') : (transferir ? transferir.length+(transferir.length===1?' projeto de talhão veio':' projetos de talhões vieram')+' de outro planejamento. Eles só saem de lá quando você salvar este planejamento.' : '') });   // os filtros usados ficam guardados no planejamento (pra avisar de talhão novo nas semanas)
   }
   const btnPlanejar = document.getElementById('cgPlanejarBtn');
   if(btnPlanejar) btnPlanejar.addEventListener('click', abrirPlano);
@@ -16687,7 +16734,7 @@ const VG_CAMPO = ['vns','estr','maximas','ladroes'];
 // Responsabilidade/Parceiro: um valor por talhão, guardado em talhoes.responsavel_parceiro (vazio no banco = "Em aberto")
 const VG_PARCEIROS = [
   { v:'Grower', cor:'#2d4a1f' }, { v:'Cerrado', cor:'#8d5524' }, { v:'Humberto', cor:'#d81b60' }, { v:'Equipe fazenda', cor:'#5e35b1' },
-  { v:'Fortgreen', cor:'#00838f' }, { v:'Emerson', cor:'#ef6c00' }, { v:'Gabriel', cor:'#1565c0' }, { v:'Edimilson', cor:'#c62828' }, { v:'Marcus', cor:'#6a7b00' }, { v:'Maico', cor:'#1a237e' }, { v:'Sérgio', cor:'#8e24aa' }, { v:'Matheus', cor:'#2e7d32' }, { v:'Daniel MSInt', cor:'#02273c' }, { v:'Luiz Souza Agro+', cor:'#61050e' }, { v:'Andre Assmann', cor:'#da0b9c' }, { v:'Pabline Simbiose', cor:'#a659a1' }, { v:'Forquimica', cor:'#0055ff' }, { v:'Chalyelson', cor:'#b70fff' }, { v:'Sumitomo', cor:'#af5a68' }, { v:'Denilson', cor:'#603959' }, { v:'Dalcin', cor:'#810e55' }, { v:'Jorge Forquímica', cor:'#74743e' }, { v:'Augusto Forquímica', cor:'#8b2a04' }, { v:'Beatriz Sumitomo', cor:'#035181' }, { v:'Frederico Sumitomo', cor:'#e50606' }, { v:'Pesquisa Gmape', cor:'#0606f4' },
+  { v:'Fortgreen', cor:'#00838f' }, { v:'Emerson', cor:'#ef6c00' }, { v:'Gabriel', cor:'#1565c0' }, { v:'Edimilson', cor:'#c62828' }, { v:'Marcus', cor:'#6a7b00' }, { v:'Maico', cor:'#1a237e' }, { v:'Sérgio', cor:'#8e24aa' }, { v:'Matheus', cor:'#2e7d32' }, { v:'Daniel MSInt', cor:'#02273c' }, { v:'Luiz Souza Agro+', cor:'#61050e' }, { v:'Andre Assmann', cor:'#da0b9c' }, { v:'Pabline Simbiose', cor:'#a659a1' }, { v:'Forquimica', cor:'#0055ff' }, { v:'Chalyelson', cor:'#b70fff' }, { v:'Sumitomo', cor:'#af5a68' }, { v:'Denilson', cor:'#603959' }, { v:'Dalcin', cor:'#810e55' }, { v:'Jorge Forquímica', cor:'#74743e' }, { v:'Augusto Forquímica', cor:'#8b2a04' }, { v:'Beatriz Sumitomo', cor:'#035181' }, { v:'Frederico Sumitomo', cor:'#e50606' }, { v:'Pesquisa Gmape', cor:'#0606f4' }, { v:'Júlio Agrichem', cor:'#00a86b' },
   { v:'Em aberto', cor:'#757575' },
 ];
 const vgParceiroCor = v=> (VG_PARCEIROS.find(p=> p.v===(v||'Em aberto')) || VG_PARCEIROS[VG_PARCEIROS.length-1]).cor;
